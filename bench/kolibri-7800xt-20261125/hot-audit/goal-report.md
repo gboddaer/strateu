@@ -33,11 +33,11 @@ commands, environments and DRM samples are in
 
 ## Budget and timing
 
-- Original allowance: 600 active minutes (10 h), external-review waiting
-  excluded; never restarted or extended.
-- Recorded active time at this snapshot: **761m14s** (goal snapshot). The user lifted the
-  10-hour time restriction on 2026-12-02; active work has no time cap.
-- Remaining: not applicable under the user's lifted-time instruction.
+- The original allowance was 600 active minutes, excluding external-review
+  waits. It was extended to 840 minutes with approximately 763 minutes
+  already used, then made unlimited at the user's request. The clock was
+  never restarted.
+- Active time at the 893-minute checkpoint: **893m03s**.
 - Uncertainty: the early reconstruction came from goal snapshots and command
   timestamps, not one clock. The earlier pause was under the original cap;
   it is not a statement that tile32 failed offline exactness.
@@ -540,9 +540,7 @@ The independent review at `hot-audit/reviews/goal-final-accepted-review-2.md` na
 
 ## Budget and merge-scope status (2 December 2026)
 
-The amended budget is **840 active minutes**. The latest ledger snapshot is
-**841m19s**, reflecting the user's later request for an unlimited budget;
-the budget was not restarted. This record corrects the earlier "no time cap" wording.
+See **Budget and timing** above for the original allowance, extension, and subsequent removal of the cap.
 
 The merge-scope objection was resolved by the clean merge `c2c6ea64`, cut from `c71b6a52`. The rejected `f7cfb114` is not the default path. The clean net diff contains only the tile32 engine change and docs; it has no `packed_attention.cuh`, Q8_K slot path, native_mmvq slots, packed tests, or prefill/MMQ experiments. The matched-profile post-merge exactness replay remains an open gap and is not claimed as a pass.
 
@@ -552,4 +550,10 @@ The prohibited merge `f7cfb114` was rejected by the completion auditor and is no
 
 ## Authoritative clean merge (2 December 2026)
 
-The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (326 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The tile32 binary after restoring the 64-row control is `d3a7556b…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. Budget accounting: 840-minute extension, snapshot 834m52s, not restarted. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.
+The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (326 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The tile32 binary after restoring the 64-row control is `d3a7556b…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.
+
+## Clean-tree scratch regression and replay
+
+The clean split accidentally dropped three baseline allocation statements in `init_scratch`. A short forced-history probe at fixed 86 slots and a 12,288-token context reproduced HIP illegal memory access (700) with **2,148 MiB free**, so falling below the reserve floor was not necessary to trigger the crash. Restoring those allocations in `d72d97e9` made the same probe exit 0 and write six full-logit rows. See `clean-scratch-probe/{command.json,before.log,after.log}`. The rebuilt HIP binary hashes to `6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e`.
+
+The first longer replay timed out at 500 seconds with 6,909 of 8,192 rows; that partial dump is not a pass. A sequential comparison of the clean default (tile env unset) and explicit tile64 at fixed 86 slots was launched with a longer timeout; see `clean-fixed86-exactness/replay.py`. This offline comparison is distinct from the historical 93-slot acceleration-path comparison and the near-32K serving qualification.
