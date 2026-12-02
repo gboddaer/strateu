@@ -5269,6 +5269,9 @@ void forward(const Engine& e, Scratch& s, int tok, float* layers_host) {
 void init_scratch(const Engine& e, Scratch& s) {
     const auto& g = e.g;
     const int N = (int) g.n_embd, FF = (int) g.n_ff, K = (int) e.top_k;
+    s.x = dalloc(N); s.h = dalloc(N); s.y = dalloc(N); s.moe = dalloc(N); s.sy = dalloc(N);
+    s.q = dalloc(g.n_head * g.head_dim); s.k = dalloc(g.n_head_kv * g.head_dim); s.v = dalloc(g.n_head_kv * g.head_dim);
+    s.att = dalloc(g.n_head * g.head_dim);
     if (attn_grouped_on()) {
         s.att_scores = dalloc((size_t) g.n_head * s.ctx);
         if (env_on("STRATA_KOLIBRI_ATTN_SPLIT_VALUE")) s.att_sums = dalloc(g.n_head);
