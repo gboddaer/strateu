@@ -550,3 +550,7 @@ The merge-scope objection is **open, not closed**. Merge `f7cfb114` still carrie
 ## Clean merge (2 December 2026)
 
 The prohibited merge `f7cfb114` was rejected by the completion auditor and is not the default path. A clean branch was cut from `c71b6a52` and contains only the grouped-attention tile32 change in `src/kolibri/kolibri_engine.cu` (source `ce03226c`, 326 insertions, 14 deletions): grouped score, packed-pair softmax/value, pv8 ordered-load path used by the exactness arm, 32-row default and 64-row control. It contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and none of the prefill/MMQ experiments. The clean binary is `99a69eef…`. The offline tile32 exactness dumps remain those previously recorded; no new matched-profile post-merge replay completed.
+
+## Authoritative clean merge (2 December 2026)
+
+The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (326 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The tile32 binary is `99a69eef…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. Budget accounting: 840-minute extension, snapshot 834m52s, not restarted. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.
