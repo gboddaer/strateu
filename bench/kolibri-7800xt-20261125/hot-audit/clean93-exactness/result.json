@@ -1,0 +1,9 @@
+{
+  "binary_sha256": "6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e",
+  "run_dump_sha256": "6f426bc8e218f65cec8db7aa96c09daf9e056eabb9af2a05595c647500e1c2b2",
+  "reference_dump_sha256": "f96554c4ef89123c5cc472c840175c73fc40c6f795c5037aeea4bfe025c4478e",
+  "bytes": 4194304000,
+  "cmp_exit": 1,
+  "verdict": "mismatch",
+  "finding": "NOT the reference configuration. Command differed from goal-numerical/8192/a-ship/command.json in 6 places: --expert-slots auto -> 93, hot-reselection round 96 -> 0, mid-request swaps 2048 -> 0, post-request swaps 1024 -> 0, and prompt/profile/dump paths. Superseded by the faithful replay in clean-aship-exactness/."
+}

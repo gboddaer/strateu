@@ -1,0 +1,52 @@
+{
+  "command": [
+    "/home/gbo/develop/strateu/build-kolibri-7800xt/strata-kolibri",
+    "--model",
+    "/fast/models/Kolibri-1-Q4_K_M/Kolibri-1-Q4_K_M.gguf",
+    "--tokens-file",
+    "/dev/shm/clean-aship32k/prompt.txt",
+    "--ctx",
+    "32768",
+    "--prefill",
+    "--cpu-threads",
+    "8",
+    "--force",
+    "286,3515,310,262,14292,1343,1444,46,17156,32,51,48,58,4037,262,398,51,11534,622,3190,286,3515,310,262,14292,1343,1444,46,17156,32,51,49,58,4037,262,398,51,11534,622,3190,286,3515,310,262,14292,1343,1444,46,17156,32,51,50,58,4037,262,398,51,11534,622,9468,32,49,45,50,53,622,3190,286,3515,310,262,398,51,11534,1444,46,17156,32,51,51,58,4037,262,398,51,11534,622,3190,286,3515,310,262,14292,1343,1444,46,17156,32,51,52,58,4037,262,398,51,11534,622,3190,286,15436,32,49,45,50,53,622,3190,286,3515,310,262,14292,1343,1444,46,17156,32",
+    "--expert-slots",
+    "88",
+    "--expert-slots-hot",
+    "--expert-slots-profile",
+    "/dev/shm/clean-aship32k/profile.tsv",
+    "--expert-slots-swaps",
+    "96",
+    "--expert-slots-swaps-final",
+    "2048",
+    "--expert-slots-reselect-every",
+    "1024",
+    "--dump-full-logits",
+    "/dev/shm/clean-aship32k/logits"
+  ],
+  "environment": {
+    "HIP_VISIBLE_DEVICES": "0",
+    "ROCR_VISIBLE_DEVICES": "0",
+    "STRATA_GEMM_DETERMINISTIC": "1",
+    "STRATA_KOLIBRI_PF_MMQ": "1",
+    "STRATA_KOLIBRI_ATTN_MB": "512",
+    "STRATA_KOLIBRI_PF_CHUNK": "512",
+    "STRATA_KOLIBRI_EXPERT_F16": "0",
+    "STRATA_KOLIBRI_RES_TOP": "56",
+    "STRATA_KOLIBRI_DECODE_BENCH": "1",
+    "STRATA_HIPBLASLT_TUNING": "/home/gbo/develop/strateu/bench/kolibri-7800xt-20261125/gfx1101-hipblaslt-shared-experimental.txt",
+    "STRATA_KOLIBRI_ATTN_PV_LOAD4": "0",
+    "STRATA_KOLIBRI_ATTN_PV_LOAD8": "1"
+  },
+  "binary_sha256": "6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e",
+  "reference_sha256": "35ccf53f3cc913476ae1a4136d2fc2d64aa2eb5ffd3933bb9db11859aa226c32",
+  "reference_bytes": 65536000,
+  "path_swaps": {
+    "prompt.txt": 4,
+    "profile.tsv": 16,
+    "logits": 24
+  },
+  "note": "goal-numerical/32k/a-ship command and environment verbatim (explicit --expert-slots 88; only prompt/profile/dump paths point at scratch copies of the preserved inputs, so the engine save-after cannot rewrite a reference)"
+}

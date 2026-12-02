@@ -1,0 +1,11 @@
+{
+  "binary_sha256": "6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e",
+  "mode": "explicit --expert-slots 93 (the count the preserved run auto-fit on the pre-clean binary), historical hot-reselection 1024/96/2048, per-layer map, seeded from a byte-identical scratch copy of the preserved a-ship profile (sha 3066432d...)",
+  "dump_sha256": "a1e3d051ef70548976f25128ed8a5231008cb17a4dc9af105ad4e066e442cd1a",
+  "reference_sha256": "f96554c4ef89123c5cc472c840175c73fc40c6f795c5037aeea4bfe025c4478e",
+  "bytes": 4194304000,
+  "cmp_exit": 1,
+  "stdout_line_count": 1,
+  "verdict": "mismatch",
+  "disposal": "tempfs dump deleted after this verdict was recorded; the recorded command reproduces it"
+}

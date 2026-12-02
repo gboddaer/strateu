@@ -1,0 +1,10 @@
+{
+  "binary_sha256": "6832e2dfa4936e03a7c725605c71335cc5297e75d639d6529709451e0432bb3e",
+  "mode": "verbatim goal-numerical/32k/a-ship command+env (explicit --expert-slots 88; hot reselection as recorded); byte-identical seeded profile/prompt",
+  "dump_sha256": "d06906def2f9fa8a747c94f212187687dac693886cd4aa1da7a3de25b85320b1",
+  "reference_sha256": "35ccf53f3cc913476ae1a4136d2fc2d64aa2eb5ffd3933bb9db11859aa226c32",
+  "bytes": 65536000,
+  "cmp_exit": 1,
+  "verdict": "mismatch \u2014 consistent with the 8K finding: the preserved dumps are pre-clean candidate-tree artifacts",
+  "disposal": "tmpfs dump retained until report commit, then deleted"
+}

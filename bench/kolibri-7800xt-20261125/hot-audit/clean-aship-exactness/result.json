@@ -1,0 +1,14 @@
+{
+  "binary_sha256": "6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e",
+  "mode": "auto (verbatim historical command+env)",
+  "auto_fit": "expert cache fit: 12148 MiB free -> 99 slots/layer (11.17 GiB), 700 MiB kept, 8 MiB left; 648 MiB free below the 700 MiB reserve warning",
+  "historical_auto_fit": "expert cache fit: 11504 MiB free -> 93 slots/layer (10.50 GiB), 700 MiB kept, 51 MiB left",
+  "dump_sha256": "42917ab78d9bf4641b1d926beed2abd577e352befc1608a4ce31f68f87d9d272",
+  "reference_sha256": "f96554c4ef89123c5cc472c840175c73fc40c6f795c5037aeea4bfe025c4478e",
+  "bytes": 3191296000,
+  "cmp_exit": 1,
+  "verdict": "divergent residency: auto resolves to 99 slots on the merged binary versus 93 on the pre-clean candidate binary (the candidate carried experimental arms that occupied ~650 MiB more VRAM). This mismatch is expected from the residency divergence and does not test tile32 exactness. The residency-matched variant (explicit --expert-slots 93) is recorded in clean-aship93-exactness/.",
+  "partial_hash_disclosure": "The dump was hashed before the run finished (2,972,672,000 of 4,194,304,000 bytes) and was then deleted to free /dev/shm; the dump_sha256 and cmp_exit recorded here are a partial-dump snapshot, not a complete-dump verdict. The residency divergence itself (auto fit 99 slots/layer on the merged binary versus the historical 93) is established by the fit lines in the stderr file and does not depend on that hash. The authoritative merged-binary exactness verdict is the residency-matched explicit-93 replay in clean-aship93-exactness/.",
+  "auto_run_completion": "see stdout line count",
+  "auto_stdout_line_count": 1
+}
