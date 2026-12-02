@@ -1,0 +1,28 @@
+%% Strateu Kolibri-1 Q4_K_M on RX 7800 XT, mixed GPU/CPU slot path.
+%% Reference: src/kolibri/kolibri_engine.cu (layer_step, pool_experts, k_moe_sum2, slots_tick).
+flowchart TD
+    A["Enter decode with prompt KV state and final prompt ID<br/>Dense and shared weights stay in VRAM<br/>Routed experts: 384 per layer; persistent cache example: 94 slots/layer"]
+    B["Process one input token, batch = 1<br/>First input is final prompt ID; later inputs are sampled IDs<br/>Embed token and start layer 0 of 50"]
+    C["GPU: attention norm, Q/K/V projections, RoPE, write new KV row<br/>40 sliding layers: up to 513 visible positions<br/>10 full layers: all positions so far<br/>48 query heads, 4 KV heads, head dimension 128"]
+    D["GPU: attention output, residual/norm, router<br/>Score 384 experts for this token and select 6<br/>Router weights remain on GPU for the merge"]
+    E["Copy 6 IDs and the 2,560-float FFN input to host<br/>Wait for the layer's payload, look up six IDs in this layer's cache and prepare the CPU activation<br/>Split the six selections into H hits and 6 minus H misses"]
+    F["GPU resident leg: submit the six slot indices<br/>Miss entries target a zero-weight slot<br/>Batch gate and up matvecs separately → SwiGLU → down matvec<br/>Expert-only graph replay when supported and enabled"]
+    G["CPU miss leg: overlaps the resident submission<br/>Workers use the once-quantized FFN input and read miss weights from pinned RAM<br/>Gate/up → SwiGLU → down for each miss, using multiple CPU workers<br/>No expert-weight H2D on this CPU-miss path"]
+    H["Upload the CPU result rows, zero on hits<br/>Current buffer: 6 × 2,560 FP32 values = 60 KiB/layer"]
+    I["Join resident output and CPU results<br/>Compute shared expert on GPU<br/>In original six-pick order: shared result plus weighted GPU and CPU rows<br/>Post-FFN norm and residual update"]
+    J{"More of the 50 layers<br/>for this token?"}
+    K["GPU: final norm and vocabulary projection<br/>Select one next token; emit it<br/>50 × 6 = 300 routed selections per generated token"]
+    L{"Stop token, length limit,<br/>cancellation or full context?"}
+    M["If hot cache policy is enabled, check at token boundary<br/>Typical cadence: 32 positions and ≥ 8,192 new picks<br/>Promote up to 96 experts per round over PCIe; slots persist otherwise"]
+    N["Finish request"]
+    O["If no eligible CPU pool: overflow can run on GPU<br/>and read pinned host weights; that path is not shown here"]
+
+    A --> B --> C --> D --> E
+    E --> F --> I
+    E --> G --> H --> I
+    E -.-> O
+    I --> J
+    J -->|Yes| C
+    J -->|No| K --> L
+    L -->|Yes| N
+    L -->|No| M --> B

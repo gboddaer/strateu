@@ -1,0 +1,15 @@
+kolibri: decode acceleration off (--expert-slots must be zero); running the plain decode path
+strata-kolibri: /fast/models/Kolibri-1-Q4_K_M/Kolibri-1-Q4_K_M.gguf: 903 tensors (layout checked); experts 50 x 384 blobs repacked, 42.90 GiB pinned; dense 1.62 GiB on the GPU; native expert kernels for 25 / 50 layers; 17.8 s
+prefill gemm: hipBLASLt tuning enabled (3 rows, gfx1101, version 100202)
+strata-kolibri: expert cache: PER-LAYER residency map (50 layers x 384 experts), not one global set (default; --no-expert-slots-per-layer for a single set)
+strata-kolibri: expert cache: a round every 0 position(s) (between requests only), at most 0 move(s) mid-request and 0 after a request, min gain 1.50, decay 0.70
+strata-kolibri: prefill pool: 8 lane(s) = the host + 7 thread(s), 7 pinnable physical core(s), pinned
+strata cpu pool: warning: 8 CPU expert workers are configured, but this CPU has 8 physical cores. Two workers on one core share its memory bandwidth and slow each other down. Recommended: --pool-workers 7 (or leave it out: the engine picks that by itself). It still runs as configured.
+kolibri: expert streaming unavailable (--expert-slots moves expert rows between legs); serving this run on the CPU pool
+strata-kolibri: STRATA_KOLIBRI_PF_MMQ: prompt experts on the int8 tensor units (gate/up 1474560 B, down 1095840 B per expert, 3072 selections a chunk)
+strata-kolibri: MMQ requires direct shared-expert tuning; FP16-resident expert layers and unsupported configurations retain the pool.
+strata-kolibri: hot profile: 85-86 resident expert(s) per layer seeded from /home/gbo/develop/strateu/bench/kolibri-7800xt-20261125/hot-audit/clean-scratch-probe/profile.tsv -- one set per layer (4642 layered line(s), 0 global line(s))
+strata-kolibri: expert cache: 86 slots/layer = 9.61 GiB VRAM
+strata-kolibri: (ctx, slots) draw on the same VRAM: 1 slot = 114 MiB = 5857 context tokens at 20.0 KB/token; ctx 12288 x 20480 = 0.23 GiB, 2148 MiB free (reserve 700 MiB)
+kolibri: decode PV ordered-load active
+gen: 35 35 24815 24815 10116 286

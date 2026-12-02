@@ -1,0 +1,151 @@
+ same)
+// S6: the decode's coalesced score dot flag, mirrored to the device (the kernel body is device code).
+__device__ bool g_attn_coalesced = false;
+__device__ bool g_attn_pv4 = false;   // S8b: the PV 4-chain variant (host mirrors it at startup)
+__device__ bool g_attn_pv8 = false;   // ordered V prefetch depth 8 (bitwise; host mirrors it)
+/// S6: the decode's dense gemv from the PRE-DEQUANTIZED fp16 weights (STRATA_KOLIBRI_DENSE_F16): no per-token
+/// Q4_K dequant (the decode's pre-expert chain measured 0.9 ms/layer = 66%% of the decode's wall, at 36 GB/s
+/// effective = 6%% of the T4's bandwidth - the dequant, not the bandwidth).  The x vector is converted to fp16
+/// once per call site; the dot accumulates in fp32.
+/// The row body both F16 grids share (one function, two grids: the per-row arithmetic cannot drift between them).
+__device__ __forceinline__ float row_dot_f16(const __half* row, const __half* x, int n_in, float* sh) {
+    float acc = 0.f;
+    for (int c = threadIdx.x * 8; c < n_in; c += blockDim.x * 8) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(row + c);
+        const uint4 xv = *reinterpret_cast<const uint4*>(x + c);
+        const __half* wh = reinterpret_cast<const __half*>(&wv);
+        const __half* xh = reinterpret_cast<const __half*>(&xv);
+#pragma unroll
+        for (int l = 0; l < 8; ++l) acc = fmaf(__half2float(wh[l]), __half2float(xh[l]), acc);
+    }
+    return block_sum(acc, sh);
+}
+__global__ void k_gemv_f16(const __half* __restrict__ W, const __half* __restrict__ x, int n_in, float* y, int n_out) {
+    __shared__ float sh[kThreads];
+    const int o = blockIdx.x;
+    y[o] = row_dot_f16(W + (size_t) o * (size_t) n_in, x, n_in, sh);
+}
+
+// T3 (plan 2026-10-28-kolibri-r9700-speed.md): the same row under a capped grid.  A GEMV with a large row count
+// pays for one block per row - 128 000 single-row blocks at the LM head's shape - and above kGemvGsMinOut rows a
+// grid-stride form over the SAME rows is faster: measured on the R9700 at n_out = 128 000, 1.902 ms against
+// 2.120
+
+===== SNIP =====
+
+path oracle still
+    // prints BITWISE PASS because no generated id moves.  STRATA_KOLIBRI_ATTN_PV4=0 is the A/B arm.
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_PV4");
+    return v == nullptr || (v[0] != 0 && std::atoi(v) != 0);
+#endif
+}
+
+__host__ __device__ inline bool attn_pv8_on() {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return g_attn_pv8;
+#else
+    static const bool on = env_on("STRATA_KOLIBRI_ATTN_PV_LOAD8");
+    return on;
+#endif
+}
+
+static inline bool attn_kt_on() {
+    // ON by default: unlike ATTN_COALESCED this is not a numerics change - the mirror holds the same values and the
+    // dot keeps the scalar d order - and the oracle prints BITWISE PASS with it enabled (measured on this card).
+    // STRATA_KOLIBRI_ATTN_KT=0 reproduces the pre-K27 path for an A/B.
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_KT");
+    return v == nullptr || (v[0] != 0 && std::atoi(v) != 0);
+}
+
+// Experimental: compute the attention scores in a grouped kernel (one K load shared by the query heads of a KV
+// group), then run the existing softmax/value body from that score buffer.  The score arithmetic keeps the
+// coalesced lane order, so this is a scheduling change and is gated by full-logit equality.
+static inline bool attn_grouped_on() {
+    // ON by default: bitwise against the coalesced path (max |a-b| 0.0 on forced full logits at 512 and 8K) and
+    // 512 28.27 -> 29.92 tok/s, 8K 19.19 -> 23.16. STRATA_KOLIBRI_ATTN_GROUPED=0 is the A/B arm.
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_GROUPED");
+    return v == nullptr || (v[0] != 0 && std::atoi(v) != 0);
+}
+
+__host__ __device__ inline bool attn_coalesced_on() {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return g_attn_coalesced;   // the host sets it once at startup
+#else
+    // ON by default: strict 33-case gate tied PolyStrata 32/33 vs 32/33, and it is worth 512 25.51 -> 28.33
+    // tok/s. STRATA_KOLIBRI_ATTN_COALESCED=0 is the A/B arm.
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_COALE
+
+===== SNIP =====
+
+     }
+        } else if constexpr (OrderedLoads) {
+            // Full layers only: expose independent V loads but preserve the position-ordered sum.
+            const __half* v = vc + (size_t) kvh * rows * D + i;
+            int p = 0;
+            if (attn_pv8_on()) {
+                for (; p + 7 < n_pos; p += 8) {
+                    const float v0 = __half2float(v[(size_t) p * D]);
+                    const float v1 = __half2float(v[(size_t) (p + 1) * D]);
+                    const float v2 = __half2float(v[(size_t) (p + 2) * D]);
+                    const float v3 = __half2float(v[(size_t) (p + 3) * D]);
+                    const float v4 = __half2float(v[(size_t) (p + 4) * D]);
+                    const float v5 = __half2float(v[(size_t) (p + 5) * D]);
+                    const float v6 = __half2float(v[(size_t) (p + 6) * D]);
+                    const float v7 = __half2float(v[(size_t) (p + 7) * D]);
+                    acc += sc[p] * v0;
+                    acc += sc[p + 1] * v1;
+                    acc += sc[p + 2] * v2;
+                    acc += sc[p + 3] * v3;
+                    acc += sc[p + 4] * v4;
+                    acc += sc[p + 5] * v5;
+                    acc += sc[p + 6] * v6;
+                    acc += sc[p + 7] * v7;
+                }
+            }
+            for (; p + 3 < n_pos; p += 4) {
+                const float v0 = __half2float(v[(size_t) p * D]);
+                const float v1 = __half2float(v[(size_t) (p + 1) * D]);
+                const float v2 = __half2float(v[(size_t) (p + 2) * D]);
+                const float v3 = __half2float(v[(size_t) (p + 3) * D]);
+                acc += sc[p] * v0;
+                acc += sc[p + 1] * v1;
+                acc += sc[p + 2] * v2;
+                acc += sc[p + 3] * v3;
+            }
+            for (; p < n_pos; ++p) acc += sc[p] * __half2float(v[(size_t) p * D]);
+        } else {
+            for (int p = 0; p < n_pos; ++p) {
+                const int64_t gp = first + p, slot = sliding ? gp % swa : gp;
+                acc += sc[p] * __half2flo
+
+===== SNIP =====
+
+D / value_dims), value_dims, 0, st>>>(
+                        s.vc[l], vtc, s.att, s.att_scores, s.att_sums, s.ctx, H, HKV, s.pos, g.n_swa, s.ctx,
+                        sliding, g_two_pass_max);
+                } else {
+                    static const bool load4 = env_on("STRATA_KOLIBRI_ATTN_PV_LOAD4") || env_on("STRATA_KOLIBRI_ATTN_PV_LOAD8");
+                    static const bool check = env_on("STRATA_KOLIBRI_ATTN_PV_LOAD4_CHECK");
+                    if (load4 && !sliding && vtc == nullptr) {
+                        std::vector<float> ref;
+                        if (check) {
+                            k_attn_from_scores<false><<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                                s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx,
+                                1.0f / sqrtf((float) D), false, g_two_pass_max, ktc, vtc, s.att_scores, s.ctx);
+                            ref.resize((size_t) H * D);
+                            KC(cudaMemcpyAsync(ref.data(), s.att, ref.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                            KC(cudaStreamSynchronize(st));
+                        }
+                        k_attn_from_scores<true><<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                            s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx,
+                            1.0f / sqrtf((float) D), false, g_two_pass_max, ktc, vtc, s.att_scores, s.ctx);
+                        KC(cudaGetLastError());
+                        static bool announced = false;
+                        if (!announced) {
+                            std::fprintf(stderr, "kolibri: decode PV ordered-load active\n");
+                            announced = true;
+                        }
+                        if (check) {
+                            std::vector<float> got(ref.size());
+                            KC(cudaMemcpyAsync(got.data(), s.att, got.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                            KC(cudaStre

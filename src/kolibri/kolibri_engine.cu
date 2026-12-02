@@ -721,6 +721,7 @@ cudaStream_t g_st = nullptr;   // the router kernels require a created stream (k
 // S6: the decode's coalesced score dot flag, mirrored to the device (the kernel body is device code).
 __device__ bool g_attn_coalesced = false;
 __device__ bool g_attn_pv4 = false;   // S8b: the PV 4-chain variant (host mirrors it at startup)
+__device__ bool g_attn_pv8 = false;   // ordered V prefetch depth 8 (bitwise; host mirrors it)
 /// S6: the decode's dense gemv from the PRE-DEQUANTIZED fp16 weights (STRATA_KOLIBRI_DENSE_F16): no per-token
 /// Q4_K dequant (the decode's pre-expert chain measured 0.9 ms/layer = 66%% of the decode's wall, at 36 GB/s
 /// effective = 6%% of the T4's bandwidth - the dequant, not the bandwidth).  The x vector is converted to fp16
@@ -1597,6 +1598,15 @@ __host__ __device__ inline bool attn_pv4_on() {
 #endif
 }
 
+__host__ __device__ inline bool attn_pv8_on() {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return g_attn_pv8;
+#else
+    static const bool on = env_on("STRATA_KOLIBRI_ATTN_PV_LOAD8");
+    return on;
+#endif
+}
+
 static inline bool attn_kt_on() {
     // ON by default: unlike ATTN_COALESCED this is not a numerics change - the mirror holds the same values and the
     // dot keeps the scalar d order - and the oracle prints BITWISE PASS with it enabled (measured on this card).
@@ -1605,12 +1615,24 @@ static inline bool attn_kt_on() {
     return v == nullptr || (v[0] != 0 && std::atoi(v) != 0);
 }
 
+// Experimental: compute the attention scores in a grouped kernel (one K load shared by the query heads of a KV
+// group), then run the existing softmax/value body from that score buffer.  The score arithmetic keeps the
+// coalesced lane order, so this is a scheduling change and is gated by full-logit equality.
+static inline bool attn_grouped_on() {
+    // ON by default: bitwise against the coalesced path (max |a-b| 0.0 on forced full logits at 512 and 8K) and
+    // 512 28.27 -> 29.92 tok/s, 8K 19.19 -> 23.16. STRATA_KOLIBRI_ATTN_GROUPED=0 is the A/B arm.
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_GROUPED");
+    return v == nullptr || (v[0] != 0 && std::atoi(v) != 0);
+}
+
 __host__ __device__ inline bool attn_coalesced_on() {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return g_attn_coalesced;   // the host sets it once at startup
 #else
-    static const bool on = env_on("STRATA_KOLIBRI_ATTN_COALESCED");
-    return on;
+    // ON by default: strict 33-case gate tied PolyStrata 32/33 vs 32/33, and it is worth 512 25.51 -> 28.33
+    // tok/s. STRATA_KOLIBRI_ATTN_COALESCED=0 is the A/B arm.
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_COALESCED");
+    return v == nullptr || (v[0] != 0 && std::atoi(v) != 0);
 #endif
 }
 
@@ -1649,10 +1671,15 @@ __global__ void k_kt_window_dp(const __half* kc, const __half* vc, __half* kt, _
     vt[dst] = vc[src];
 }
 
+// Mode 0: existing attention; 1: export exponentials and denominator; 2: value only.
+template <int Mode = 0, bool OrderedLoads = false, bool PackedPairs = false>
 __device__ void k_attn_body(const float* q, const __half* kc, const __half* vc, float* out, int H, int HKV, int D, int pos,
                        int64_t swa, int ctx, float scale, bool sliding, bool force_2pass = false, int bench_mode = 0,
-                       int two_pass_max = 11000, const __half* ktc = nullptr, const __half* vtc = nullptr) {
-    extern __shared__ float sc[];
+                       int two_pass_max = 11000, const __half* ktc = nullptr, const __half* vtc = nullptr,
+                       const float* scores_in = nullptr, int score_stride = 0,
+                       float* split_scores = nullptr, float* split_sums = nullptr) {
+    extern __shared__ float shared_scores[];
+    float* sc = shared_scores;
     __shared__ float sh[512];   // sized for the widest block the two-pass path launches (512 = 4 slices x D)
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const int64_t rows = sliding ? swa : ctx;
@@ -1675,8 +1702,18 @@ __device__ void k_attn_body(const float* q, const __half* kc, const __half* vc, 
     // one K row (a warp instruction covers 256 B) and the dot finishes with a warp shuffle reduce.
     // The summation order changes (the shuffle tree vs the scalar loop), so this is a NUMERICS change: it is
     // env-gated (STRATA_KOLIBRI_ATTN_COALESCED) and KL-gated, and the plain path stays bitwise without it.
+    float sum = 0.f;
+    if constexpr (Mode == 2) {
+        sc = split_scores + (size_t) h * score_stride;
+        sum = split_sums[h];
+    } else {
     const bool coal = D == 128 && attn_coalesced_on();
-    if (coal) {
+    if (scores_in != nullptr) {
+        // Experimental grouped-score path: another kernel already computed the same per-head dot with the
+        // coalesced lane order.  Copy it into the shared score array and keep the softmax/value code unchanged.
+        for (int p = threadIdx.x; p < n_pos; p += blockDim.x)
+            sc[p] = scores_in[(size_t) h * (size_t) score_stride + p];
+    } else if (coal) {
         if (threadIdx.x < D) qsm[threadIdx.x] = qh[threadIdx.x];
         __syncthreads();
         const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nwarp = (int) blockDim.x >> 5;
@@ -1713,11 +1750,24 @@ __device__ void k_attn_body(const float* q, const __half* kc, const __half* vc, 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) { if ((int) threadIdx.x < s) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + s]); __syncthreads(); }
     mx = sh[0];
     __syncthreads();
-    float sum = 0.f;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) { sc[p] = expf(sc[p] - mx); sum += sc[p]; }
     sum = block_sum(sum, sh);
+    if constexpr (Mode == 1) {
+        float* dst = split_scores + (size_t) h * score_stride;
+        if constexpr (PackedPairs) {
+            dst = split_scores + (size_t) (h / 2) * n_pos * 2 + h % 2;
+            for (int p = threadIdx.x; p < n_pos; p += blockDim.x) dst[(size_t) p * 2] = sc[p];
+        } else {
+            for (int p = threadIdx.x; p < n_pos; p += blockDim.x) dst[p] = sc[p];
+        }
+        if (threadIdx.x == 0) split_sums[h] = sum;
+    }
+    }
+    if constexpr (Mode != 1) {
     const bool pv4 = attn_pv4_on() && vtc != nullptr && D == 128;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+    const int dim0 = Mode == 2 ? blockIdx.y * blockDim.x : 0;
+    const int dim_end = Mode == 2 ? min(D, dim0 + (int) blockDim.x) : D;
+    for (int i = dim0 + threadIdx.x; i < dim_end; i += blockDim.x) {
         float acc = 0.f;
         if (pv4) {
             // four interleaved chains over the SAME products, then one fixed reduction - only the order changes
@@ -1745,6 +1795,41 @@ __device__ void k_attn_body(const float* q, const __half* kc, const __half* vc, 
                 const int64_t gp = first + p, slot = sliding ? gp % swa : gp;
                 acc += sc[p] * __half2float(vtbase[(size_t) i * rows + slot]);
             }
+        } else if constexpr (OrderedLoads) {
+            // Full layers only: expose independent V loads but preserve the position-ordered sum.
+            const __half* v = vc + (size_t) kvh * rows * D + i;
+            int p = 0;
+            if (attn_pv8_on()) {
+                for (; p + 7 < n_pos; p += 8) {
+                    const float v0 = __half2float(v[(size_t) p * D]);
+                    const float v1 = __half2float(v[(size_t) (p + 1) * D]);
+                    const float v2 = __half2float(v[(size_t) (p + 2) * D]);
+                    const float v3 = __half2float(v[(size_t) (p + 3) * D]);
+                    const float v4 = __half2float(v[(size_t) (p + 4) * D]);
+                    const float v5 = __half2float(v[(size_t) (p + 5) * D]);
+                    const float v6 = __half2float(v[(size_t) (p + 6) * D]);
+                    const float v7 = __half2float(v[(size_t) (p + 7) * D]);
+                    acc += sc[p] * v0;
+                    acc += sc[p + 1] * v1;
+                    acc += sc[p + 2] * v2;
+                    acc += sc[p + 3] * v3;
+                    acc += sc[p + 4] * v4;
+                    acc += sc[p + 5] * v5;
+                    acc += sc[p + 6] * v6;
+                    acc += sc[p + 7] * v7;
+                }
+            }
+            for (; p + 3 < n_pos; p += 4) {
+                const float v0 = __half2float(v[(size_t) p * D]);
+                const float v1 = __half2float(v[(size_t) (p + 1) * D]);
+                const float v2 = __half2float(v[(size_t) (p + 2) * D]);
+                const float v3 = __half2float(v[(size_t) (p + 3) * D]);
+                acc += sc[p] * v0;
+                acc += sc[p + 1] * v1;
+                acc += sc[p + 2] * v2;
+                acc += sc[p + 3] * v3;
+            }
+            for (; p < n_pos; ++p) acc += sc[p] * __half2float(v[(size_t) p * D]);
         } else {
             for (int p = 0; p < n_pos; ++p) {
                 const int64_t gp = first + p, slot = sliding ? gp % swa : gp;
@@ -1753,7 +1838,8 @@ __device__ void k_attn_body(const float* q, const __half* kc, const __half* vc, 
         }
         out[(size_t) h * D + i] = acc / sum;
     }
-    } else {
+    }
+    } else if constexpr (Mode == 0) {
         // K25: the old two-pass path recomputed every score INSIDE the per-dimension loop, i.e. D times per
         // position per block: n_pos * D * D FMAs.  At 32K that is ~50 GFLOP/token of pure recompute, which is
         // why long-context decode sat at 0.6 tok/s while the KV read alone allows ~400.  Tiled online softmax:
@@ -1855,6 +1941,122 @@ __global__ void k_attn(const float* q, const __half* kc, const __half* vc, float
     const int n_vis = sliding ? (pos + 1 < (int) swa ? pos + 1 : (int) swa) : pos + 1;
     k_attn_body(q, kc, vc, out, H, HKV, D, pos, swa, ctx, scale, sliding, false, bench_mode, two_pass_max, ktc, vtc);
 }
+template <bool OrderedLoads = false>
+__global__ void k_attn_from_scores(const float* q, const __half* kc, const __half* vc, float* out, int H, int HKV,
+                                int D, int pos, int64_t swa, int ctx, float scale, bool sliding, int two_pass_max,
+                                const __half* ktc, const __half* vtc, const float* scores, int score_stride) {
+    k_attn_body<0, OrderedLoads>(q, kc, vc, out, H, HKV, D, pos, swa, ctx, scale, sliding, false, 0, two_pass_max,
+                                 ktc, vtc, scores, score_stride);
+}
+
+// Split launch keeps unnormalized weights and the same final division and PV accumulation order.
+__global__ void k_attn_softmax_packed_pairs(const float* scores, float* packed, float* sums, int ctx,
+                                            int H, int HKV, int pos, int64_t swa, bool sliding, int two_pass_max) {
+    k_attn_body<1, false, true>(nullptr, nullptr, nullptr, nullptr, H, HKV, 128, pos, swa, ctx, 0.f,
+                                sliding, false, 0, two_pass_max, nullptr, nullptr, scores, ctx, packed, sums);
+}
+
+// Full layers only. Two heads share each V load; both retain their original
+// position-ordered accumulator and divide by the unchanged denominator last.
+__global__ void k_attn_value_packed_pairs(const __half* vc, const float2* weights, const float* sums,
+                                         float* out, int rows, int visible, int first, bool sliding, int per) {
+    const int pair = blockIdx.x, dim = blockIdx.y * 32 + threadIdx.x;
+    const __half* v = vc + (size_t) (pair * 2 / per) * rows * 128 + dim;
+    const float2* w = weights + (size_t) pair * visible;
+    float a = 0.f, b = 0.f;
+    int p = 0;
+    for (; p + 7 < visible; p += 8) {
+        float x[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int slot = sliding ? (first + p + j) % rows : first + p + j;
+            x[j] = __half2float(v[(size_t) slot * 128]);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { a += w[p + j].x * x[j]; b += w[p + j].y * x[j]; }
+    }
+    for (; p < visible; ++p) {
+        const int slot = sliding ? (first + p) % rows : first + p;
+        const float x = __half2float(v[(size_t) slot * 128]);
+        a += w[p].x * x;
+        b += w[p].y * x;
+    }
+    out[(size_t) (2 * pair) * 128 + dim] = a / sums[2 * pair];
+    out[(size_t) (2 * pair + 1) * 128 + dim] = b / sums[2 * pair + 1];
+}
+
+// Diagnostic: change only the PV reduction; QK and softmax stay on the reference tree.
+__global__ void k_attn_value_partial_pairs(const __half* vc, const float2* weights, const float* sums,
+                                           float* out, int rows, int visible, int per) {
+    constexpr int shares = 16;
+    const int pair = blockIdx.x, lane = threadIdx.x % 32, share = threadIdx.x / 32;
+    const int d = blockIdx.y * 32 + lane;
+    const __half* v = vc + (size_t) (2 * pair / per) * rows * 128 + d;
+    const float2* w = weights + (size_t) pair * visible;
+    float a = 0.f, b = 0.f;
+    for (int p = share; p < visible; p += shares) {
+        const float x = __half2float(v[(size_t) p * 128]);
+        a += w[p].x * x;
+        b += w[p].y * x;
+    }
+    __shared__ float2 partial[shares][32];
+    partial[share][lane] = make_float2(a, b);
+    __syncthreads();
+    if (share != 0) return;
+    a = b = 0.f;
+    for (int p = 0; p < shares; ++p) {
+        a += partial[p][lane].x;
+        b += partial[p][lane].y;
+    }
+    out[(size_t) (2 * pair) * 128 + d] = a / sums[2 * pair];
+    out[(size_t) (2 * pair + 1) * 128 + d] = b / sums[2 * pair + 1];
+}
+
+__global__ void k_attn_softmax_split(float* scores, float* sums, int stride, int H, int HKV, int pos,
+                                     int64_t swa, int ctx, bool sliding, int two_pass_max) {
+    k_attn_body<1>(nullptr, nullptr, nullptr, nullptr, H, HKV, 128, pos, swa, ctx, 0.f, sliding, false, 0,
+                   two_pass_max, nullptr, nullptr, scores, stride, scores, sums);
+}
+
+__global__ void k_attn_value_split(const __half* vc, const __half* vtc, float* out, float* scores, float* sums,
+                                   int stride, int H, int HKV, int pos, int64_t swa, int ctx, bool sliding,
+                                   int two_pass_max) {
+    k_attn_body<2>(nullptr, nullptr, vc, out, H, HKV, 128, pos, swa, ctx, 0.f, sliding, false, 0,
+                   two_pass_max, nullptr, vtc, nullptr, stride, scores, sums);
+}
+
+/// Experimental grouped score: one block per (KV head group, row tile).  Every query head in the group reads the
+/// same K row once and evaluates its own dot with the coalesced lane order (four halves per lane, the same
+/// shuffle tree), so the scores are the same values the single-kernel coalesced path writes into shared memory.
+__global__ void k_attn_scores_grouped(const float* q, const __half* kc, float* scores, int H, int HKV, int D,
+                                      int pos, int64_t swa, int ctx, float scale, bool sliding, int score_stride,
+                                      int tile_rows) {
+    if (D != 128 || H / HKV > 16) return;
+    __shared__ float qs[16 * 128];
+    const int kvh = blockIdx.x, ng = H / HKV, h0 = kvh * ng;
+    const int64_t rows = sliding ? swa : ctx;
+    const int n_pos = sliding ? (pos + 1 < (int) swa ? pos + 1 : (int) swa) : pos + 1;
+    const int64_t first = sliding ? (int64_t) pos + 1 - n_pos : 0;
+    const int p0 = blockIdx.y * tile_rows, p1 = min(n_pos, p0 + tile_rows);
+    if (p0 >= n_pos) return;
+    for (int i = threadIdx.x; i < ng * D; i += blockDim.x) qs[i] = q[(size_t) (h0 + i / D) * D + i % D];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nwarp = (int) blockDim.x >> 5;
+    const __half2* kbase = reinterpret_cast<const __half2*>(kc) + (size_t) kvh * rows * (D / 2);
+    for (int p = p0 + wid; p < p1; p += nwarp) {
+        const int64_t gp = first + p, slot = sliding ? gp % swa : gp;
+        const __half2* kp2 = kbase + slot * (D / 2) + lane * 2;
+        const float2 a = __half22float2(kp2[0]);
+        const float2 b = __half22float2(kp2[1]);
+        for (int j = 0; j < ng; ++j) {
+            const float* qj = qs + (size_t) j * D + lane * 4;
+            float part = qj[0] * a.x + qj[1] * a.y + qj[2] * b.x + qj[3] * b.y;
+            for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+            if (lane == 0) scores[(size_t) (h0 + j) * score_stride + p] = part * scale;
+        }
+    }
+}
+
 /// graph decode: the position from device memory; the dynamic shared memory is the two-pass size (0) so one
 /// capture serves every position (the smem path bakes n_vis into the launch and cannot be replayed across pos).
 __global__ void k_attn_p(const float* q, const __half* kc, const __half* vc, float* out, int H, int HKV, int D,
@@ -2053,18 +2255,46 @@ struct ActSet {
     float* wts_h = nullptr;   // pinned: the router weights, D2H'd alongside the ids on g_st
 };
 
+// Separate from the prefill pool's staging allocation. The final merge can
+// still read this mapping when a request exits or unwinds.
+struct MappedDecodeRows {
+    float* host = nullptr;
+    float* device = nullptr;
+    cudaStream_t consumer = nullptr;
+    MappedDecodeRows() = default;
+    MappedDecodeRows(const MappedDecodeRows&) = delete;
+    MappedDecodeRows& operator=(const MappedDecodeRows&) = delete;
+    ~MappedDecodeRows() {
+        if (!host) return;
+        // If quiescing failed, leave the mapping alive rather than unpin in flight.
+        if (cudaStreamSynchronize(consumer) == cudaSuccess) (void) cudaFreeHost(host);
+    }
+};
+
 struct Scratch {
+    MappedDecodeRows one_queue_rows;
     int ctx = 8192, pos = 0;
+    bool cross_norm_ready = false;
     // P4: the MMQ expert leg.  The library's contract is PER GROUP (see src/prefill/prefill.cpp:4936): each group of
     // <= 16 experts gets its own quantize of its own rows, group-relative bounds, an identity id table, a zeroed
     // MMQ tail, and a group-sized destination that the caller scatters.  Anything else reads the wrong rows.
     void *mmq_xq = nullptr, *mmq_xqh = nullptr, *mmq_gu_stage = nullptr, *mmq_d_stage = nullptr;
+    void *mmq_gu_stage2 = nullptr, *mmq_d_stage2 = nullptr;
+    uint8_t* mmq_pair_cache = nullptr;
+    cudaStream_t mmq_copy_st = nullptr;
+    cudaEvent_t mmq_ready[2] = {nullptr, nullptr}, mmq_done[2] = {nullptr, nullptr};
     float *mmq_gu = nullptr, *mmq_h = nullptr, *mmq_dm = nullptr;
     int32_t *mmq_row_tok = nullptr, *mmq_row_sel = nullptr, *mmq_bounds = nullptr, *mmq_ident = nullptr;
     std::vector<int32_t> mmq_row_tok_h, mmq_row_sel_h, mmq_bounds_h;
     int64_t mmq_rows_cap = 0;
     bool mmq_gout = false;   // P4: gout_m already holds the chunk's expert rows (no host round trip)
     float *x, *h, *y, *q, *k, *v, *att, *router, *eg, *eu, *eh, *ey, *sg, *su, *sh, *sy, *moe, *wts, *logits;
+    float* att_scores = nullptr;   // STRATA_KOLIBRI_ATTN_GROUPED: per-head scores from the grouped kernel
+    float* att_sums = nullptr;     // opt-in split: one softmax denominator per query head
+    float* att_pair_weights = nullptr;
+    float* att_pair_sums = nullptr;
+    char* dec_q8_h = nullptr;      // shared Q8_1 image of the FFN-normalized layer input
+    char* dec_q8_ff = nullptr;   // compact resident batch: K rows of the FF activation
     __half* dec_h16 = nullptr;    // S6: the decode's fp16 activation copies (for the fp16 dense gemv)
     // K29: the residency path's own fp16 buffers - h's copy and the SwiGLU output.  They must NOT be dec_h16/dec_h16's
     // neighbours: those are allocated only when STRATA_KOLIBRI_DENSE_F16 is set (off by default), and reusing
@@ -3028,11 +3258,84 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 k_attn_dp<<<H, geometry_key > 0 ? kThreads : 512, (size_t) smem_rows * sizeof(float), st>>>(
                     s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos_d, g.n_swa, s.ctx, 1.0f / sqrtf((float) D), sliding,
                     g_two_pass_max, ktc, vtc);
-            else
+            else if (s.att_scores != nullptr && D == 128 && H / HKV <= 16 && n_vis <= g_two_pass_max &&
+                     attn_coalesced_on()) {
+                static const int tile_rows = [] {
+                    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_TILE_ROWS");
+                    const int n = v != nullptr ? std::atoi(v) : 0;
+                    return (n == 32 || n == 48 || n == 64 || n == 96 || n == 128) ? n : 32;
+                }();
+                const int tiles = (n_vis + tile_rows - 1) / tile_rows;
+                k_attn_scores_grouped<<<dim3(HKV, tiles), 256, 0, st>>>(
+                    s.q, s.kc[l], s.att_scores, H, HKV, D, s.pos, g.n_swa, s.ctx, 1.0f / sqrtf((float) D), sliding,
+                    s.ctx, tile_rows);
+                if (s.att_pair_weights && !sliding && !vtc && !s.kv_int8) {
+                    const int64_t first = sliding ? s.pos + 1 - n_vis : 0;
+                    k_attn_softmax_packed_pairs<<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                        s.att_scores, s.att_pair_weights, s.att_pair_sums, s.ctx, H, HKV, s.pos, g.n_swa, sliding, g_two_pass_max);
+                    static const bool partial = env_on("STRATA_KOLIBRI_ATTN_PACKED_PARTIAL");
+                    const auto* pairs = reinterpret_cast<const float2*>(s.att_pair_weights);
+                    if (partial)
+                        k_attn_value_partial_pairs<<<dim3(H / 2, 4), 512, 0, st>>>(
+                            s.vc[l], pairs, s.att_pair_sums, s.att, vis_cap, n_vis, H / HKV);
+                    else
+                        k_attn_value_packed_pairs<<<dim3(H / 2, 4), 32, 0, st>>>(
+                            s.vc[l], pairs, s.att_pair_sums, s.att, vis_cap, n_vis, first, sliding, H / HKV);
+                    KC(cudaGetLastError());
+                    static bool announced = false;
+                    if (!announced) {
+                        std::fprintf(stderr, "kolibri: packed %s FP16 value active\n", partial ? "partial" : "ordered");
+                        announced = true;
+                    }
+                } else if (s.att_sums) {
+                    k_attn_softmax_split<<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                        s.att_scores, s.att_sums, s.ctx, H, HKV, s.pos, g.n_swa, s.ctx, sliding, g_two_pass_max);
+                    constexpr int value_dims = 32;
+                    k_attn_value_split<<<dim3(H, D / value_dims), value_dims, 0, st>>>(
+                        s.vc[l], vtc, s.att, s.att_scores, s.att_sums, s.ctx, H, HKV, s.pos, g.n_swa, s.ctx,
+                        sliding, g_two_pass_max);
+                } else {
+                    static const bool load4 = env_on("STRATA_KOLIBRI_ATTN_PV_LOAD4") || env_on("STRATA_KOLIBRI_ATTN_PV_LOAD8");
+                    static const bool check = env_on("STRATA_KOLIBRI_ATTN_PV_LOAD4_CHECK");
+                    if (load4 && !sliding && vtc == nullptr) {
+                        std::vector<float> ref;
+                        if (check) {
+                            k_attn_from_scores<false><<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                                s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx,
+                                1.0f / sqrtf((float) D), sliding, g_two_pass_max, ktc, vtc, s.att_scores, s.ctx);
+                            ref.resize((size_t) H * D);
+                            KC(cudaMemcpyAsync(ref.data(), s.att, ref.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                            KC(cudaStreamSynchronize(st));
+                        }
+                        k_attn_from_scores<true><<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                            s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx,
+                            1.0f / sqrtf((float) D), false, g_two_pass_max, ktc, vtc, s.att_scores, s.ctx);
+                        KC(cudaGetLastError());
+                        static bool announced = false;
+                        if (!announced) {
+                            std::fprintf(stderr, "kolibri: decode PV ordered-load active\n");
+                            announced = true;
+                        }
+                        if (check) {
+                            std::vector<float> got(ref.size());
+                            KC(cudaMemcpyAsync(got.data(), s.att, got.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                            KC(cudaStreamSynchronize(st));
+                            if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0 ||
+                                !std::all_of(got.begin(), got.end(), [](float f) { return std::isfinite(f); })) {
+                                std::fprintf(stderr, "PV ordered-load mismatch at layer %lld, rows %d\n", (long long) l, n_vis);
+                                std::exit(1);
+                            }
+                            std::fprintf(stderr, "PV ordered-load parity rows=%d\n", n_vis);
+                        }
+                    } else k_attn_from_scores<false><<<H, kThreads, (size_t) n_vis * sizeof(float), st>>>(
+                        s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx, 1.0f / sqrtf((float) D), sliding,
+                        g_two_pass_max, ktc, vtc, s.att_scores, s.ctx);
+                }
+            } else
             k_attn<<<H, n_vis <= g_two_pass_max ? kThreads : 512, n_vis <= g_two_pass_max ? (size_t) n_vis * sizeof(float) : (size_t) 4096 * sizeof(float), st>>>(
                 s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx, 1.0f / sqrtf((float) D), sliding, 0, g_two_pass_max, ktc, vtc);
         }
-        if (ktc != nullptr && !steady) s.kt_ready[(size_t) l] = 1;   // host bookkeeping: the eager form ran
+        if (ktc != nullptr && !steady) s.kt_ready[(size_t) l] = 1;   // the eager mirror ran
         if (!steady && reuse_gate_kv_path() && (int) l == attn_dump_layer()) {
             const int64_t stride = sliding ? (int64_t) g.n_swa : (int64_t) s.ctx;
             const int64_t rows = std::min<int64_t>((int64_t) s.pos + 1, stride);
@@ -4969,6 +5272,16 @@ void init_scratch(const Engine& e, Scratch& s) {
     s.x = dalloc(N); s.h = dalloc(N); s.y = dalloc(N); s.moe = dalloc(N); s.sy = dalloc(N);
     s.q = dalloc(g.n_head * g.head_dim); s.k = dalloc(g.n_head_kv * g.head_dim); s.v = dalloc(g.n_head_kv * g.head_dim);
     s.att = dalloc(g.n_head * g.head_dim);
+    if (attn_grouped_on()) {
+        s.att_scores = dalloc((size_t) g.n_head * s.ctx);
+        if (env_on("STRATA_KOLIBRI_ATTN_SPLIT_VALUE")) s.att_sums = dalloc(g.n_head);
+        if ((env_on("STRATA_KOLIBRI_ATTN_PACKED_ORDERED") || env_on("STRATA_KOLIBRI_ATTN_PACKED_PARTIAL")) &&
+            s.one_queue_rows.host &&
+            g.head_dim == 128 && g.n_head_kv > 0 && (g.n_head / g.n_head_kv) % 2 == 0) {
+            s.att_pair_weights = dalloc((size_t) g.n_head * s.ctx);
+            s.att_pair_sums = dalloc(g.n_head);
+        }
+    }
     s.router = dalloc(g.n_expert);
     s.eg = dalloc((size_t) K * FF); s.eu = dalloc((size_t) K * FF); s.eh = dalloc((size_t) K * FF); s.ey = dalloc((size_t) K * N);
     if (env_on_default_on("STRATA_KOLIBRI_ZERO_BUFFER")) {
@@ -6990,8 +7303,10 @@ int strata::kolibri::run(int argc, char** argv) {
     }
 #endif
     {   // S6: mirror the decode's coalesced-dot flag to the device (the kernel body is device code)
-        const bool v = env_on("STRATA_KOLIBRI_ATTN_COALESCED");
+        const bool v = attn_coalesced_on();   // host default (on) must reach the device branch too
         KC(cudaMemcpyToSymbol(g_attn_coalesced, &v, sizeof(bool)));
+        const bool p8 = attn_pv8_on();
+        KC(cudaMemcpyToSymbol(g_attn_pv8, &p8, sizeof(bool)));
     }
     {   // T4: the packed Q4_K/Q6_K nibble extraction (bitwise; the parity arm in tools/kolibri/grid_shape_bench.cu
         // asserts it element by element).  Its only consumers in this engine are the token-embedding gathers
