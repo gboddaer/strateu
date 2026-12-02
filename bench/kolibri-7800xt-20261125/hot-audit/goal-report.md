@@ -37,7 +37,7 @@ commands, environments and DRM samples are in
   waits. It was extended to 840 minutes with approximately 763 minutes
   already used, then made unlimited at the user's request. The clock was
   never restarted.
-- Active time at the 893-minute checkpoint: **893m03s**.
+- Active time at the latest supplied checkpoint: **916m04s**.
 - Uncertainty: the early reconstruction came from goal snapshots and command
   timestamps, not one clock. The earlier pause was under the original cap;
   it is not a statement that tile32 failed offline exactness.
@@ -522,8 +522,7 @@ builds the same
 same 4,642-line, 93-slot profile as the matched run, but auto-fit 92 slots
 per layer instead of 93 and used the `6d68380e…` build; it produced
 `23a71d9b…`, not the preserved `f96554c4…`. A 1,024-row matched-profile
-attempt timed out before logits. No post-merge default exactness result is
-claimed. The earlier byte-identical 8K tile32 dump remains the tested
+attempt timed out before logits. The clean-tree fixed-86 replay is recorded separately below; the historical 93-slot run remains distinct. The earlier byte-identical 8K tile32 dump remains the tested
 forced-history result, not a post-merge matched-profile run. This gap is
 open, not converted into a pass. Both digests are recorded in
 `hot-audit/postmerge-default/hashes.txt`.
@@ -546,14 +545,14 @@ The merge-scope objection was resolved by the clean merge `c2c6ea64`, cut from `
 
 ## Clean merge (2 December 2026)
 
-The prohibited merge `f7cfb114` was rejected by the completion auditor and is not the default path. A clean branch was cut from `c71b6a52` and contains only the grouped-attention tile32 change in `src/kolibri/kolibri_engine.cu` (source `ce03226c`, 326 insertions, 14 deletions): grouped score, packed-pair softmax/value, pv8 ordered-load path used by the exactness arm, 32-row default and 64-row control. It contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and none of the prefill/MMQ experiments. The clean binary after restoring the 64-row control is `d3a7556b…`. The offline tile32 exactness dumps remain those previously recorded; no new matched-profile post-merge replay completed.
+The prohibited merge `f7cfb114` was rejected by the completion auditor and is not the default path. A clean branch was cut from `c71b6a52` and contains only the grouped-attention tile32 change in `src/kolibri/kolibri_engine.cu` (source `ce03226c`, 329 insertions, 14 deletions including the scratch fix): grouped score, packed-pair softmax/value, pv8 ordered-load path used by the exactness arm, 32-row default and 64-row control. It contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and none of the prefill/MMQ experiments. The clean binary with the restored scratch allocations is `6832e2df…`. The offline tile32 exactness dumps remain those previously recorded; no new matched-profile post-merge replay completed.
 
 ## Authoritative clean merge (2 December 2026)
 
-The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (326 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The tile32 binary after restoring the 64-row control is `d3a7556b…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.
+The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (329 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The binary with the restored scratch allocations is `6832e2df…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.
 
 ## Clean-tree scratch regression and replay
 
 The clean split accidentally dropped three baseline allocation statements in `init_scratch`. A short forced-history probe at fixed 86 slots and a 12,288-token context reproduced HIP illegal memory access (700) with **2,148 MiB free**, so falling below the reserve floor was not necessary to trigger the crash. Restoring those allocations in `d72d97e9` made the same probe exit 0 and write six full-logit rows. See `clean-scratch-probe/{command.json,before.log,after.log}`. The rebuilt HIP binary hashes to `6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e`.
 
-The first longer replay timed out at 500 seconds with 6,909 of 8,192 rows; that partial dump is not a pass. A sequential comparison of the clean default (tile env unset) and explicit tile64 at fixed 86 slots was launched with a longer timeout; see `clean-fixed86-exactness/replay.py`. This offline comparison is distinct from the historical 93-slot acceleration-path comparison and the near-32K serving qualification.
+The fixed-86 comparison then completed. The clean default (tile env unset) and explicit tile64 both exited 0 at 86 slots with 12,288 context, each writing 8,192 rows and 4,194,304,000 bytes. Both full-logit SHA-256 values are `909ddc3972586650546426275daea6ad08f77e6be227862593918f6bdb0077c0`; `cmp` exited 0. The default run took 601.96 s and the tile64 control 742.75 s, both on binary `6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e`. Results are in `clean-fixed86-exactness/{default-retry-result.json,tile64-retry-result.json,cmp-retry.txt}`. This closes the matched-profile offline exactness gap for the clean tree; it remains distinct from the historical 93-slot `f96554c4…` dumps and the near-32K serving qualification.
