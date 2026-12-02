@@ -149,10 +149,9 @@ Offline logit checks:
 
 Tile32 passed exact-logit checks on the tested offline histories. Those
 checks do not qualify the dynamic serving profile or establish prefill
-non-regression. Tile32 is committed and merged (`d4947d3c`, merge
-`f7cfb114`, report commits `0cab04de`, `a822e185`, `4bc82f41`,
-`ce530970`, `20d4337e`, `92ec100c`); Q8_K+packed
-remains opt-in and unqualified. Shipping Q8_1 remains the fallback.
+non-regression. Tile32 is committed and merged (`ce03226c`, clean merge
+`c2c6ea64`, report commit `78ca29d7`). Q8_K+packed is not merged and remains
+unqualified. Shipping Q8_1 remains the fallback.
 
 ## Numerical quality
 
@@ -340,9 +339,7 @@ and still blocked qualification and promotion.
 
 No explicit material-drift approval was requested or granted. Q8_K+packed
 fails its numerical gates. Tile32 is merged under the amended exception.
-The merge contains opt-in Q8_K+packed experimental code; every Q8_K and
-packed-attention path is environment-gated and off by default. That inclusion
-is a disclosed scope exception, not a promotion. Shipping
+The clean merge contains only the tile32 engine change. Q8_K+packed is not in the merged tree and is not promoted. Shipping
 Q8_1 remains the fallback and the default decode arithmetic stays Q8_1.
 
 ## Artifacts and reproduction
@@ -457,7 +454,7 @@ request drained all eight tokens and exited 0
 the static profile only. Dynamic 87-slot reset still failed, and auto-fit/88
 slots breached 700 MiB; those are recorded as failures.
 
-**Static prefill.** Twelve counterbalanced 8K pairs at 86 static slots measured
+**Static prefill.** Twelve 8K runs in six counterbalanced pairs at 86 static slots measured
 23.902 versus 23.258 tok/s for tile32 versus shipping (+0.644 tok/s;
 95% CI −0.026 to +1.313). Prefill
 was 26.572 versus 26.316 s. The paired prefill delta was +0.256 s (95% interval
@@ -514,7 +511,7 @@ free-running reference: PolyStrata 46.625 versus Strata 19.960 tok/s.**
 
 ## Merge record and auditor limits
 
-The exact tile32 source commit is `d4947d3c1d523e67bc92d98d0b476107a2d8f223` and the merge commit is `f7cfb114fb076602599d9c16e098b925a5ff7efa`. The default path selects 32 attention rows; `STRATA_KOLIBRI_ATTN_TILE_ROWS` can still choose 48, 64, 96 or 128. The merged tree contains the env-gated Q8_K+packed code; it is not the default, is not promoted, and is not qualified by this merge.
+The exact tile32 source commit is `ce03226c74cefeb7364964b53fdb107e6ddf9f94` and the clean merge is `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`. The default path selects 32 attention rows; `STRATA_KOLIBRI_ATTN_TILE_ROWS` can still choose 48, 64, 96 or 128. Q8_K+packed is not merged, not promoted, and not qualified by this merge.
 
 The previous auditor's remaining limits are retained, not converted into passes: the auto-fit 89-slot startup reported 674 MiB and fixed 88 slots reported 698 MiB after requests, both below the 700 MiB floor; dynamic 87-slot reset/replay exactness failed in both tile arms while the static 86-slot near-32K control passed at sampled checkpoints. The 86-slot result is the only serving qualification and does not qualify dynamic placement. The fresh PolyStrata and Strata logs are a matched free-running reference, not a matched shipping-profile decode comparison. The expanded worst-row replay, four new executable-code cases and paired PPL bootstrap are recorded above; the CUDA runtime and HIP GPU/UVA-only reset comparison were not obtained. No reproducible tile32 decode speed gain is claimed and no matched prefill non-regression is claimed outside the user-authorized 4.0% exception.
 
@@ -543,14 +540,16 @@ The independent review at `hot-audit/reviews/goal-final-accepted-review-2.md` na
 
 ## Budget and merge-scope status (2 December 2026)
 
-The amended budget is **840 active minutes**. The ledger snapshot at this checkpoint is **831m47s used**, leaving about eight minutes; the budget was not restarted. This record corrects the earlier "no time cap" wording.
+The amended budget is **840 active minutes**. The latest ledger snapshot is
+**841m19s**, reflecting the user's later request for an unlimited budget;
+the budget was not restarted. This record corrects the earlier "no time cap" wording.
 
-The merge-scope objection is **open, not closed**. Merge `f7cfb114` still carries `src/kolibri/packed_attention.cuh`, packed tests, CUDA `native_mmvq` changes, and Q8_K/packed plus unrelated paths. That violates the objective's "do not merge Q8_K+packed" and the merge contract. Disclosure is not authorization. The next step is a clean tile32-only commit from `c71b6a52`, followed by a matched-profile default exactness replay. The current default is therefore not claimed as the exact tile32-only merge.
+The merge-scope objection was resolved by the clean merge `c2c6ea64`, cut from `c71b6a52`. The rejected `f7cfb114` is not the default path. The clean net diff contains only the tile32 engine change and docs; it has no `packed_attention.cuh`, Q8_K slot path, native_mmvq slots, packed tests, or prefill/MMQ experiments. The matched-profile post-merge exactness replay remains an open gap and is not claimed as a pass.
 
 ## Clean merge (2 December 2026)
 
-The prohibited merge `f7cfb114` was rejected by the completion auditor and is not the default path. A clean branch was cut from `c71b6a52` and contains only the grouped-attention tile32 change in `src/kolibri/kolibri_engine.cu` (source `ce03226c`, 326 insertions, 14 deletions): grouped score, packed-pair softmax/value, pv8 ordered-load path used by the exactness arm, 32-row default and 64-row control. It contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and none of the prefill/MMQ experiments. The clean binary is `99a69eef…`. The offline tile32 exactness dumps remain those previously recorded; no new matched-profile post-merge replay completed.
+The prohibited merge `f7cfb114` was rejected by the completion auditor and is not the default path. A clean branch was cut from `c71b6a52` and contains only the grouped-attention tile32 change in `src/kolibri/kolibri_engine.cu` (source `ce03226c`, 326 insertions, 14 deletions): grouped score, packed-pair softmax/value, pv8 ordered-load path used by the exactness arm, 32-row default and 64-row control. It contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and none of the prefill/MMQ experiments. The clean binary after restoring the 64-row control is `d3a7556b…`. The offline tile32 exactness dumps remain those previously recorded; no new matched-profile post-merge replay completed.
 
 ## Authoritative clean merge (2 December 2026)
 
-The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (326 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The tile32 binary is `99a69eef…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. Budget accounting: 840-minute extension, snapshot 834m52s, not restarted. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.
+The default branch is now `performance1` at merge `c2c6ea641c64cd95d6a498a6dad6eb557bf5c4fd`, merging clean source `ce03226c74cefeb7364964b53fdb107e6ddf9f94`. The net diff from `c71b6a52` is one engine file (326 insertions, 14 deletions) plus the campaign/report docs; it contains no `packed_attention.cuh`, no Q8_K slot path, no `native_mmvq` slots, no packed tests, and no prefill/MMQ experiments. The tile32 binary after restoring the 64-row control is `d3a7556b…`. The previous merge `f7cfb114` is retained only as rejected history and is not the default path. Budget accounting: 840-minute extension, snapshot 834m52s, not restarted. The post-merge matched-profile exactness gap remains open and is not claimed as a pass.

@@ -1,0 +1,6 @@
+# sha256sum build-kolibri-7800xt/strata-kolibri
+binary_sha256 6d68380e4325478ef338c0efb8ac9f0727eb0d8fe6941205c5cf9aa89d168df3
+# sha256sum /dev/shm/postmerge-default/a-ship/logits
+logits_sha256 23a71d9b0208e0b720589f1aab562e8c4520080326d5006707ca1c4cf35264f4
+# reference: goal-representative/tile32-exact-hashes.txt
+reference_tile32_sha256 f96554c4ef89123c5cc472c840175c73fc40c6f795c5037aeea4bfe025c4478e

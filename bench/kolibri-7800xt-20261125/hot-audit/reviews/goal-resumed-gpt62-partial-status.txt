@@ -1,0 +1,3 @@
+Run: 2a76b0da-2426-4b95-ada7-07b2bf3cc4d7
+Model: openai-codex/gpt-6.2-sol
+Status: failed; requested unavailable child tools get_search_content and source_check. The saved text is partial evidence, not a workflow pass.

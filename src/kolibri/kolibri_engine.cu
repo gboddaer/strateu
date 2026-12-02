@@ -3263,7 +3263,7 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 static const int tile_rows = [] {
                     const char* v = std::getenv("STRATA_KOLIBRI_ATTN_TILE_ROWS");
                     const int n = v != nullptr ? std::atoi(v) : 0;
-                    return (n == 32 || n == 48 || n == 96 || n == 128) ? n : 32;
+                    return (n == 32 || n == 48 || n == 64 || n == 96 || n == 128) ? n : 32;
                 }();
                 const int tiles = (n_vis + tile_rows - 1) / tile_rows;
                 k_attn_scores_grouped<<<dim3(HKV, tiles), 256, 0, st>>>(
