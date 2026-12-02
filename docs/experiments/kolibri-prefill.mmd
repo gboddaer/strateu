@@ -1,0 +1,39 @@
+%% Strateu Kolibri-1 Q4_K_M on RX 7800 XT, single request.
+%% Reference: src/kolibri/kolibri_engine.cu (alloc_slots, forward_multi, slots_tick).
+flowchart TD
+    A["Load GGUF once<br/>Dense and shared-expert weights → VRAM<br/>Routed weights → pinned host table, 50 × 384 expert blobs"]
+    B["Seed the persistent expert cache in VRAM<br/>IDs or saved per-layer profile; auto fit after KV and scratch<br/>Example: 94 slots/layer at 32K = 4,700 resident blobs"]
+    C{"New prompt tokens left<br/>before the decode seed?"}
+    D["Take T = min(512, remaining) tokens<br/>8,191 prompt IDs → 8,190 prefill tokens → 16 chunks<br/>32,768 prompt IDs → 32,767 prefill tokens → 64 chunks"]
+    E["Upload T token IDs and embed T rows<br/>Start layer 0 of 50 for this chunk"]
+    F["GPU attention for T rows: norm, Q/K/V, RoPE, KV update<br/>40 sliding layers with a 513-row KV ring; 10 full layers<br/>48 query heads, 4 KV heads, head dimension 128"]
+    G["Attention output and FFN norm, then GPU router<br/>384 candidates/token → 6 expert IDs and weights/token<br/>T × 6 selections, up to 3,072; publish IDs to pinned host memory"]
+    H{"Opt-in MMQ supported<br/>for this configuration?"}
+    I["Group token selections by expert ID<br/>U distinct touched experts, U ≤ 384<br/>Up to 16 experts/group, up to 24 groups/layer/chunk<br/>Pad each expert to at least 8 rows; ignore padding on scatter"]
+    J{"For each expert in this group:<br/>resident in this layer's slot cache?"}
+    K["Hit: copy gate/up and down device-to-device<br/>Persistent slot stays resident"]
+    L["Miss: copy gate/up and down from pinned RAM over PCIe<br/>About 2.21–2.55 MB of weight payload per expert blob"]
+    M["Stage one blob per touched expert per chunk, not per token<br/>Two staging buffers: upload next group while current group computes<br/>Ready/consumed events guard buffer reuse"]
+    N["GPU MMQ: quantize selected activations → gate/up → SwiGLU → down<br/>Apply each expert's weights to all its assigned token rows<br/>Scatter unweighted results to original token/selection rows"]
+    O{"More expert groups<br/>in this layer?"}
+    P["Pool fallback for the campaign's CPU-pool configuration<br/>CPU reads pinned weights for the assigned token rows<br/>Upload expert outputs for the GPU merge"]
+    Q["Compute shared expert on GPU<br/>For each token, merge six weighted routed rows plus shared output<br/>Post-FFN norm and residual update"]
+    R{"More of the 50 layers<br/>for this chunk?"}
+    S["Finish chunk and advance prompt position<br/>Optional adaptive prefill feed: check promotion policy here<br/>Typical cap: 96 moves per round; promotions upload weight blobs"]
+    U["Optional post-prompt hot-set update, cap 2,048 moves<br/>Hand off KV state and last prompt ID to decode"]
+    V["Separate CLI-only experiment: two chronological subchunks per layer<br/>Each attention call still takes ≤ 512 tokens; bounded temporary cache<br/>reuses staged blobs across the pair. Not the default loop."]
+
+    A --> B --> C
+    C -->|Yes| D --> E --> F --> G --> H
+    H -->|Yes| I --> J
+    H -->|No| P --> Q
+    J -->|Hit| K --> M
+    J -->|Miss| L --> M
+    M --> N --> O
+    O -->|Yes| J
+    O -->|No| Q
+    Q --> R
+    R -->|Yes| F
+    R -->|No| S --> C
+    C -->|No| U
+    E -.-> V
