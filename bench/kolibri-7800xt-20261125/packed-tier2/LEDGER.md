@@ -113,6 +113,25 @@ them byte-for-byte (`f839d6ed…`, cmp 0), validating the instrument.
   gives `cmp` 0 against the default binary. Dumps: `/tmp/packed-cert/pair/h_{def,packed}.bin`;
   v1 dump kept as `h_packed-diverged.bin` for the record.
 
+## Gate-1 record (2026-12-03)
+
+Both arms ran the 8,191-id forced history (`tools/kolibri/decode_ids8191.txt`), 8,192 logits rows each,
+rc=0, shared seed profile, serialized on the GPU. Reference = a-ship on the default binary
+(`6832e2dfa4936e03…`); candidate = d-packed on the ported binary (`68ed2e395b190637…`); d-packed stderr
+carries all four arm markers (resident Q8_K, batched resident Q8_K, one-queue mixed expert, packed FP16
+attention). Verdict: **top-1 74.58%** (4096-row sample, vocab 128000 verified), **mean KL 0.4648**,
+p95 1.874, p99 6.746, max 18.84; high-confidence (margin > 1.0) flips 253 of 2371 - a wide FAIL of the
+98% gate, and far worse than the campaign-era D arm (93.49%, mean KL 0.0624 at the same row count).
+
+Disclosures: (1) the first metric pass passed rows=8193 - vocab computed 127984, every sampled row
+shifted by 16 floats; that pass was discarded and recomputed at the verified 8192 rows (note stored in
+the compare JSON). (2) `seed.tsv` is a disclosed substitution (the preserved clean-scratch-probe
+profile): the campaign's MMQTOUCH-derived seed was not reproducible; both arms share the same profile so
+the arms stay matched to each other. (3) Why the ported arm measures far worse than the campaign D arm
+is NOT confirmed; candidates: the batched resident Q8_K path vs the campaign's replay-checked per-pick
+path, packed-attention interactions on the merged tree, cross-binary context in the campaign numbers
+(its A side was the pre-clean `35d570…` binary). No hypothesis is claimed as cause.
+
 ## Tasks
 
 | # | Task | How | GPU | Est. | Status |
@@ -120,14 +139,14 @@ them byte-for-byte (`f839d6ed…`, cmp 0), validating the instrument.
 | T0 | Preconditions | branch `p4-gfx1101-default`, GPU free, >= 20 GB disk, `run_numerical_8192.py` imports, model file present | no | 5 min | DONE 2026-12-03 (branch, GPU free, 77 GB, no engine running, model present) |
 | T1 | Port the arm default-off | port `SLOT_Q8K`, `SLOT_Q8K_BATCH`, `DEC_ONE_QUEUE` (+ their hunks of `expert_stream_kernels.cuh`, `packed_attention.cuh`, tests) from `tile32-default`/`d4947d3c` onto `p4-gfx1101-default`; every new flag must default off; build | no | 2-4 h | DONE 2026-12-03 (v3 build SHA `68ed2e395b190637…`; v1 `ae4d320c…` failed T2, see T2 record) |
 | T2 | Default-vs-default bit-identity after the port | two forced runs, no env, on the ported tree vs the current binary on the recorded fixed-86 command; `cmp` must be 0 | yes | ~25 min | DONE 2026-12-03 (`cmp` 0: default `f839d6ed86ebea46…` == packed-v3 `f839d6ed…`; the default dump also reproduces the preserved Dec-2 record byte-for-byte. v1/v2 binaries DIVERGED (`ac9376b0…`) - root cause and fix in the T2 record) |
-| T3a | Instrument: add `--binary` to `run_numerical_8192.py` | 5-line argparse + cmd change; default argument keeps today's path | no | 10 min | `NOT-RUN` |
-| T3 | Gate 1: teacher-forced 8,192 rows | `run_numerical_8192.py a-ship` (default binary) vs `d-packed` (candidate binary), fresh out/log roots; compare with the existing compare tooling; evidence in `packed-tier2/gate1/` | yes | ~25 min | `NOT-RUN` |
-| T4 | Gate 2: chase | `greedy_chase.py` candidate vs default on the 5 chase prompts (`chase-20261202/prompts/`) | yes | ~35 min | `NOT-RUN` |
-| T5 | Gate 3: divergence character | `fast_arm_certificate.py` divergence analysis at the T4 divergences (needs gate 1 dumps + T4 tokens) | no | 20 min | `NOT-RUN` |
-| T6 | Gate 4: held-out PPL | re-run the D and A dumps on `heldout_ids8191.txt` with the current binaries, then `heldout_paired_ci.py` (20k draws, seed 8032 as recorded); new tool if the old script no longer imports | yes | ~30 min | `NOT-RUN` |
-| T7 | Gate 5: functional | `degeneration_gate.py`, `needle_audit.py`, the 33-case suite with the recorded runner; pin the runner from the goal-functional record before running; 33-case >= 32/33 with 33 ties recorded as ties | mixed | ~1 h | `NOT-RUN` |
-| T8 | Gate 6: cross-engine context | the llama.cpp CPU reference chase as in `chase-20261202/`; recorded, not a gate | no | ~30 min | `NOT-RUN` |
-| T9 | Assembly + decision | `fast_arm_certificate.py` emits `certificate.json` + summary; per-gate table; docs update only if all gates pass and the owner approves the opt-in; otherwise record FAIL verbatim | no | 30 min | `NOT-RUN` |
+| T3a | Instrument: add `--binary` to `run_numerical_8192.py` | 5-line argparse + cmd change; default argument keeps today's path | no | 10 min | DONE 2026-12-03 (commit da065e7e; smoke T3b passed: rc=0, all four arm markers) |
+| T3 | Gate 1: teacher-forced 8,192 rows | `run_numerical_8192.py a-ship` (default binary) vs `d-packed` (candidate binary), fresh out/log roots; compare with the existing compare tooling; evidence in `packed-tier2/gate1/` | yes | ~25 min | **FAIL 2026-12-03: top-1 74.58% (gate >= 98%), mean KL 0.4648, p95 1.874, p99 6.746; high-conf flips 253/2371; both arms rc=0, d-packed carries all four arm markers. `gate1/compare-a-d.json`; record below** |
+| T4 | Gate 2: chase | `greedy_chase.py` candidate vs default on the 5 chase prompts (`chase-20261202/prompts/`) | yes | ~35 min | NOT-RUN(gate 1 failed - early-exit rule) |
+| T5 | Gate 3: divergence character | `fast_arm_certificate.py` divergence analysis at the T4 divergences (needs gate 1 dumps + T4 tokens) | no | 20 min | NOT-RUN(gate 1 failed) |
+| T6 | Gate 4: held-out PPL | re-run the D and A dumps on `heldout_ids8191.txt` with the current binaries, then `heldout_paired_ci.py` (20k draws, seed 8032 as recorded); new tool if the old script no longer imports | yes | ~30 min | NOT-RUN(gate 1 failed; prior +0.349% point / [-0.67%, +1.41%] CI stays context only) |
+| T7 | Gate 5: functional | `degeneration_gate.py`, `needle_audit.py`, the 33-case suite with the recorded runner; pin the runner from the goal-functional record before running; 33-case >= 32/33 with 33 ties recorded as ties | mixed | ~1 h | NOT-RUN(gate 1 failed) |
+| T8 | Gate 6: cross-engine context | the llama.cpp CPU reference chase as in `chase-20261202/`; recorded, not a gate | no | ~30 min | NOT-RUN(sequence ended at gate 1; the 2 December three-engine chase stays as context) |
+| T9 | Assembly + decision | `fast_arm_certificate.py` emits `certificate.json` + summary; per-gate table; docs update only if all gates pass and the owner approves the opt-in; otherwise record FAIL verbatim | no | 30 min | DONE 2026-12-03 (`packed-tier2/certificate.json`: **NOT CERTIFIED**; arm stays unpromoted, not offered as a qualified opt-in; no default changed) |
 
 Order and early exit: T0 -> T1 -> T2 -> T3a -> T3 -> T4 -> T5 -> T6 -> T7 ->
 T8 -> T9. The first failed gate ends the GPU sequence; later tasks record
