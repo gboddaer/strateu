@@ -63,12 +63,40 @@ prior numbers are not grandfathered. A gate-1 FAIL ends the sequence with the
 remaining tasks `NOT-RUN(gate 1 failed)`; that is a completed, honest
 certificate, and the arm stays unpromoted.
 
+## T1 port record (2026-12-03)
+
+Ported from `tile32-default` (`d4947d3c`) onto `p4-gfx1101-default`: `kolibri_engine.cu` (plus
+`expert_stream_kernels.cuh`, new `packed_attention.cuh`, the `native_mmvq.hpp`/`native_mmvq.cu`
+slot-kernel additions, the q8k-quantizer test change, and the unregistered `tests/kolibri/packed_attention.cu`
+probe). `kolibri_expert_partition.hpp` and its test were NOT ported: nothing in either tree includes the
+header. CMakeLists is unchanged (its only candidate-side delta registered the unported partition test).
+
+The candidate tree diverges from the shipped default in eight default-behavior decisions, identified by
+reading the full 1,655-line `main..tile32-default` engine diff. Each was reconciled so the default path
+(no arm envs) stays byte-identical:
+
+1. `STRATA_MMVQ_SLOTS` default ON -> OFF (the shipped tree has no `native_mmvq_slots` dispatch).
+2. `STRATA_KOLIBRI_PF_HOT_FEED` default ON -> OFF (the recipe sets it explicitly when replicating arm D).
+3. `STRATA_KOLIBRI_SLOTS_GRAPH` default ON -> OFF.
+4. `STRATA_KOLIBRI_SLOTS_OVERLAP` default ON -> derived: ON only with `DEC_ONE_QUEUE` or `SLOT_Q8K`; an
+   explicit env value (including 0) always wins. This keeps the candidate's added `slots_use_stream` and
+   one-queue-auto gates inert on the default path (they now require an arm env).
+5. The selected-MMVQ gate regained the shipped `g_expert_no_pin` requirement (the candidate relaxed it).
+6. `MMQ_DEFER_CPU_PREP` and `MMQ_TAIL_ONLY` gfx1101 arch-auto defaults -> env-only.
+7. The tile-rows whitelist regained `64` (the shipped tree kept the 64-row control).
+8. `STRATA_KOLIBRI_SLOTS_PER_LAYER` was checked and LEFT AS SHIPPED (it exists in `main` with the same
+   `env_on_default_on` default - candidate and shipped agree here).
+
+Build: `build-kolibri-7800xt/strata-kolibri`, SHA-256 `ae4d320c57cfb71c…`
+(binary copy `/tmp/packed-cert/strata-kolibri-packed`; full hash at `/tmp/packed-cert/packed.sha`).
+`dequant_bf16_test --selftest` passed after the build (7,168 values covered -> OK).
+
 ## Tasks
 
 | # | Task | How | GPU | Est. | Status |
 |---|---|---|---|---|---|
-| T0 | Preconditions | branch `p4-gfx1101-default`, GPU free, >= 20 GB disk, `run_numerical_8192.py` imports, model file present | no | 5 min | `NOT-RUN(prepared, not verified today)` |
-| T1 | Port the arm default-off | port `SLOT_Q8K`, `SLOT_Q8K_BATCH`, `DEC_ONE_QUEUE` (+ their hunks of `expert_stream_kernels.cuh`, `packed_attention.cuh`, tests) from `tile32-default`/`d4947d3c` onto `p4-gfx1101-default`; every new flag must default off; build | no | 2-4 h | `NOT-RUN` |
+| T0 | Preconditions | branch `p4-gfx1101-default`, GPU free, >= 20 GB disk, `run_numerical_8192.py` imports, model file present | no | 5 min | DONE 2026-12-03 (branch, GPU free, 77 GB, no engine running, model present) |
+| T1 | Port the arm default-off | port `SLOT_Q8K`, `SLOT_Q8K_BATCH`, `DEC_ONE_QUEUE` (+ their hunks of `expert_stream_kernels.cuh`, `packed_attention.cuh`, tests) from `tile32-default`/`d4947d3c` onto `p4-gfx1101-default`; every new flag must default off; build | no | 2-4 h | DONE 2026-12-03 (build SHA `ae4d320c57cfb71c…`; record below) |
 | T2 | Default-vs-default bit-identity after the port | two forced runs, no env, on the ported tree vs the current binary on the recorded fixed-86 command; `cmp` must be 0 | yes | ~25 min | `NOT-RUN` |
 | T3a | Instrument: add `--binary` to `run_numerical_8192.py` | 5-line argparse + cmd change; default argument keeps today's path | no | 10 min | `NOT-RUN` |
 | T3 | Gate 1: teacher-forced 8,192 rows | `run_numerical_8192.py a-ship` (default binary) vs `d-packed` (candidate binary), fresh out/log roots; compare with the existing compare tooling; evidence in `packed-tier2/gate1/` | yes | ~25 min | `NOT-RUN` |

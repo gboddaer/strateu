@@ -2441,6 +2441,8 @@ void validate_stream(void* stream) {
     if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
 }
 void launch_check() {
+    static const bool skip = [] { const char* v = std::getenv("STRATA_MMVQ_SKIP_LAUNCH_CHECK"); return v != nullptr && v[0] == '1'; }();
+    if (skip) return;
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("native MMVQ launch: ") + cudaGetErrorString(error));
@@ -3519,6 +3521,168 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
+}
+
+namespace {
+
+struct SlotPtrs {
+    const void* w;
+    const void* x;
+    float* y;
+};
+
+__device__ __forceinline__ SlotPtrs slot_ptrs(const MmvqSlots& s, int j) {
+    return {s.w[j], s.x[j], s.y[j]};
+}
+
+__device__ __forceinline__ SlotPtrs slot_ptrs(const MmvqIds& s, int j) {
+    return {static_cast<const uint8_t*>(s.base) + std::size_t(s.ids[j]) * s.weight_stride,
+            static_cast<const uint8_t*>(s.x) + std::size_t(j / s.x_every) * s.x_stride,
+            s.y + std::size_t(j) * s.y_stride};
+}
+
+// Several matrices of one format and shape in one launch: blockIdx.y is the matrix, and the rest is the
+// single-column MMVQ layout.  Bitwise to one native_mmvq launch per matrix.
+template <typename F, int ROWS, typename S>
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const auto* w = static_cast<const typename F::Block*>(at.w);
+    const auto* x = static_cast<const Q81Block*>(at.x);
+    float* y = at.y;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[ROWS] = {};
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        tmp[i] = warp_sum(tmp[i]);
+        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+// The rows whose blocks fit one warp: each warp takes rows of its own, same terms and reduction.
+template <typename F, int ROWS, typename S, int G = 1>
+__launch_bounds__(WARPS * WARP)
+__global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
+    constexpr int L = WARP / G;
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const auto* w = static_cast<const typename F::Block*>(at.w);
+    const auto* x = static_cast<const Q81Block*>(at.x);
+    float* y = at.y;
+    const int lane = int(threadIdx.x), grp = lane / L, local = lane - grp * L;
+    const int warp_row0 = ROWS * (int(blockIdx.x) * WARPS + int(threadIdx.y)) * G;
+    if (warp_row0 >= n_out) return;
+    const int row0 = warp_row0 + ROWS * grp;
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[ROWS] = {};
+    if (row0 < n_out) {
+        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(local);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += 0.0f;
+        if constexpr (G == 1) {
+            tmp[i] = warp_sum(tmp[i]);
+        } else {
+#pragma unroll
+            for (int offset = WARP / 2; offset >= L; offset >>= 1) tmp[i] += 0.0f;
+#pragma unroll
+            for (int offset = L / 2; offset > 0; offset >>= 1) tmp[i] += __shfl_xor_sync(0xffffffff, tmp[i], offset, WARP);
+        }
+        if (local == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+template <typename F, typename S>
+void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
+    const dim3 threads(WARP, WARPS);
+    if (native_mmvq_slots_wide() && n_in / F::DIV * F::T <= WARP && n_in % F::DIV == 0) {
+        constexpr int ROWS = 2;
+        if (n_in / F::DIV * F::T <= WARP / 2) {
+            const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(count));
+            native_mmvq_slots_warp_kernel<F, ROWS, S, 2><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+        } else {
+            const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(count));
+            native_mmvq_slots_warp_kernel<F, ROWS, S, 1><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+        }
+        return;
+    }
+    if (n_in / F::DIV < F::BPI) {
+        constexpr int ROWS = 2;
+        const dim3 blocks(unsigned((std::size_t(n_out) + ROWS - 1) / ROWS), unsigned(count));
+        native_mmvq_slots_kernel<F, ROWS, S><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+    } else {
+        native_mmvq_slots_kernel<F, 1, S><<<dim3(unsigned(n_out), unsigned(count)), threads, 0, s>>>(slots, n_in, n_out);
+    }
+}
+
+}  // namespace
+
+bool native_mmvq_slots_wide() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SLOTS_WARP");
+#if defined(__HIPCC__)
+        return v == nullptr || v[0] != '0';
+#else
+        return v != nullptr && v[0] == '1';
+#endif
+    }();
+    return on;
+}
+
+bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream) {
+    if (ggml_type != 12 && ggml_type != 14) return false;   // Q4_K, Q6_K: what Kolibri routes
+    if (n_out <= 0 || count < 1 || count > kMmvqSlotsMax || n_in <= 0 || n_in % 256 != 0) return false;
+    for (int i = 0; i < count; ++i)
+        if (slots.w[i] == nullptr || slots.x[i] == nullptr || slots.y[i] == nullptr) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ggml_type == 12) launch_slots<Q4KTraits, MmvqSlots>(slots, count, n_in, n_out, s);
+    else launch_slots<Q6KTraits, MmvqSlots>(slots, count, n_in, n_out, s);
+    launch_check();
+    return true;
+}
+
+bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream) {
+    if (ggml_type != 12 && ggml_type != 14) return false;   // Q4_K, Q6_K: what Kolibri routes
+    if (n_out <= 0 || count < 1 || count > kMmvqSlotsMax || n_in <= 0 || n_in % 256 != 0) return false;
+    if (ids.base == nullptr || ids.ids == nullptr || ids.x == nullptr || ids.y == nullptr || ids.x_every < 1) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ggml_type == 12) launch_slots<Q4KTraits, MmvqIds>(ids, count, n_in, n_out, s);
+    else launch_slots<Q6KTraits, MmvqIds>(ids, count, n_in, n_out, s);
+    launch_check();
+    return true;
 }
 
 bool native_mmvq_selected(int ggml_type, const void* base, std::size_t weight_stride, const int* host_slots,
