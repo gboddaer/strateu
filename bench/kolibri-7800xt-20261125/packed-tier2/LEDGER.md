@@ -91,13 +91,35 @@ Build: `build-kolibri-7800xt/strata-kolibri`, SHA-256 `ae4d320c57cfb71c…`
 (binary copy `/tmp/packed-cert/strata-kolibri-packed`; full hash at `/tmp/packed-cert/packed.sha`).
 `dequant_bf16_test --selftest` passed after the build (7,168 values covered -> OK).
 
+## T2 record (2026-12-03)
+
+Instrument: the recorded `clean-scratch-probe` fixed-86 command and environment
+(`hot-audit/clean-scratch-probe/command.json`; `PF_MMQ=1` + the shared-experimental tuning table +
+`ATTN_PV_LOAD8=1`, `--expert-slots 86`, 5 forced tokens, 12 logits rows). Chosen because its preserved
+Dec-2 logits are a byte-exact campaign artifact - run 1 on the default binary (`6832e2dfa493…`) reproduced
+them byte-for-byte (`f839d6ed…`, cmp 0), validating the instrument.
+
+- v1 ported binary (`ae4d320c…`): DIVERGED (`ac9376b0…`; row 0 differs, whole-state magnitude).
+- Root cause (read from the full diff, confirmed by v3): the port silently changed the DEFAULT path in
+  three ways: (9) `pf_layer_pair_on()` auto-enabled the MMQ layer-pair prefill whenever `PF_MMQ=1` - which
+  this command sets; (10) `MMQ_PIPE`/`MMQ_DMA`/`PF_SLOTSRC` staging paths were default-on (the shipped
+  tree has no DMA staging); (11) the decode slot gemv was replaced (shipped `native_mmvq_selected` over
+  the host id list -> `gemv_ids`/`native_mmvq_ids` over device ids) and the pool-pick predicate changed
+  (`slot_ids[k] == S` vs the shipped `g_ids_host[k] >= S`).
+- Fix: (9) and (10) made env-only; (11) the shipped slot-gemv block, pool predicate and `g_st` sync are
+  restored verbatim on a new `arm_slots` gate (one-queue, resident Q8_K, compact, slot-graph, mixed-exec
+  arms take the ported block). Reconciled port list now items 1-11 in the T1 record.
+- v2 (`99bc3a5b…`) reproduced v1's divergence (the fix for (11) was not yet in); v3 (`68ed2e39…`)
+  gives `cmp` 0 against the default binary. Dumps: `/tmp/packed-cert/pair/h_{def,packed}.bin`;
+  v1 dump kept as `h_packed-diverged.bin` for the record.
+
 ## Tasks
 
 | # | Task | How | GPU | Est. | Status |
 |---|---|---|---|---|---|
 | T0 | Preconditions | branch `p4-gfx1101-default`, GPU free, >= 20 GB disk, `run_numerical_8192.py` imports, model file present | no | 5 min | DONE 2026-12-03 (branch, GPU free, 77 GB, no engine running, model present) |
-| T1 | Port the arm default-off | port `SLOT_Q8K`, `SLOT_Q8K_BATCH`, `DEC_ONE_QUEUE` (+ their hunks of `expert_stream_kernels.cuh`, `packed_attention.cuh`, tests) from `tile32-default`/`d4947d3c` onto `p4-gfx1101-default`; every new flag must default off; build | no | 2-4 h | DONE 2026-12-03 (build SHA `ae4d320c57cfb71c…`; record below) |
-| T2 | Default-vs-default bit-identity after the port | two forced runs, no env, on the ported tree vs the current binary on the recorded fixed-86 command; `cmp` must be 0 | yes | ~25 min | IN-FLIGHT (paused 2026-12-03 15:30Z): run 1 (default binary `6832e2dfa49367…`, recorded clean-scratch-probe env) dumped `/tmp/packed-cert/pair/h_def.bin` (3,072,000 B) + `h_def.{out,err}`; run 2 (packed binary `ae4d320c57cfb71c…`, same command) NOT started; then cmp + SHA-record in `pair/` |
+| T1 | Port the arm default-off | port `SLOT_Q8K`, `SLOT_Q8K_BATCH`, `DEC_ONE_QUEUE` (+ their hunks of `expert_stream_kernels.cuh`, `packed_attention.cuh`, tests) from `tile32-default`/`d4947d3c` onto `p4-gfx1101-default`; every new flag must default off; build | no | 2-4 h | DONE 2026-12-03 (v3 build SHA `68ed2e395b190637…`; v1 `ae4d320c…` failed T2, see T2 record) |
+| T2 | Default-vs-default bit-identity after the port | two forced runs, no env, on the ported tree vs the current binary on the recorded fixed-86 command; `cmp` must be 0 | yes | ~25 min | DONE 2026-12-03 (`cmp` 0: default `f839d6ed86ebea46…` == packed-v3 `f839d6ed…`; the default dump also reproduces the preserved Dec-2 record byte-for-byte. v1/v2 binaries DIVERGED (`ac9376b0…`) - root cause and fix in the T2 record) |
 | T3a | Instrument: add `--binary` to `run_numerical_8192.py` | 5-line argparse + cmd change; default argument keeps today's path | no | 10 min | `NOT-RUN` |
 | T3 | Gate 1: teacher-forced 8,192 rows | `run_numerical_8192.py a-ship` (default binary) vs `d-packed` (candidate binary), fresh out/log roots; compare with the existing compare tooling; evidence in `packed-tier2/gate1/` | yes | ~25 min | `NOT-RUN` |
 | T4 | Gate 2: chase | `greedy_chase.py` candidate vs default on the 5 chase prompts (`chase-20261202/prompts/`) | yes | ~35 min | `NOT-RUN` |

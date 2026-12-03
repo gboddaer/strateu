@@ -144,10 +144,9 @@ static inline bool pf_layer_pair_on() {
     // The tested configuration is MMQ prefill: two chronological subchunks share staged experts at each layer.
     // Automatic pairing is scoped to an explicit STRATA_KOLIBRI_PF_MMQ=1 so pool/partial prefill keeps its old
     // allocation and semantics. An explicit pair setting still wins either way; =0 restores the single chunk.
-    const char* v = std::getenv("STRATA_KOLIBRI_PF_LAYER_PAIR");
-    if (v != nullptr) return v[0] != 0 && std::atoi(v) != 0;
-    const char* m = std::getenv("STRATA_KOLIBRI_PF_MMQ");
-    return m != nullptr && m[0] != 0 && std::atoi(m) != 0;
+    // Port note (tier-2 certificate): the candidate tree auto-enabled layer-pair whenever PF_MMQ was on;
+    // the shipped default keeps single-chunk prefill. Explicit STRATA_KOLIBRI_PF_LAYER_PAIR=1 engages it.
+    return env_on("STRATA_KOLIBRI_PF_LAYER_PAIR");
 }
 static inline int pf_pair_cache_slots() {
     if (!pf_layer_pair_on()) return 0;
@@ -3868,19 +3867,32 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 if (st != g_st) e.transfer->wait_on(g_st);
             }
             g_ids_host = s.slot_ids;
-            // PolyStrata's mixed layer enqueues the resident experts and computes the rest on the CPU at the same
-            // time.  This arm gives the CPU its activation and original picks before the slot launches and then
-            // drains the pool while those launches run.  Arithmetic and the final sum order are unchanged.
+            // Port note (tier-2 certificate): the shipped slot path (native_mmvq_selected over the host id
+            // list, pool picks by the shipped ids>=S rule) is preserved verbatim whenever no slot arm is
+            // engaged, so the default path stays byte-identical. The arms (one-queue, resident Q8_K, compact,
+            // slot graph, mixed exec) take the block below, ported from the candidate tree.
+            const bool compact_res = dec_compact_res_on();
             const bool slots_overlap = slots_overlap_on() && e.cpu_threads > 0 && b.pool_ok;
             std::vector<int> ids_cpu;
-            if (slots_overlap) ids_cpu = ids_early;   // the same picks copied once above, with h_host and s.act
-            // The slot MMVQ is one selected launch per matrix, the same batched form PolyStrata uses: the slots
-            // are the weight offsets and all K picks go through the device zero slot when they are not resident.
             const bool slot_graph = !one_queue && env_on("STRATA_KOLIBRI_SLOTS_GRAPH") &&
                                     (gu.type == T_Q4_K || gu.type == T_Q6_K) &&
                                     (dn.type == T_Q4_K || dn.type == T_Q6_K);
-            std::copy(s.slot_ids.begin(), s.slot_ids.end(), s.slot_ids_stable.begin());
             const cudaStream_t slot_st = slot_graph ? slot_graph_stream() : (st != 0 ? st : g_st);
+            const bool arm_slots = one_queue || slot_q8k || compact_res || dec_mixed_exec_on() || slot_graph;
+            if (!arm_slots) {
+                gemv(gu, s.h, s.eg2, s.ids, K, 0, b.dev, b.stride);   // K21: this gate gemv ran twice per layer
+                gemv(gu, s.h, s.eu2, s.ids, K, 0, b.dev + b.L.up_off, b.stride);
+                k_swiglu<<<(K * FF + B - 1) / B, B, 0, st>>>(s.eg2, s.eu2, s.eh2, K * FF);
+                gemv(dn, s.eh2, s.ey2, s.ids, K, FF, b.dev + b.L.down_off, b.stride);
+                KC(cudaStreamSynchronize(g_st));   // the slot gemv run on g_st; k_moe_sum2 below reads ey2 on the default stream
+            } else {
+            // PolyStrata's mixed layer enqueues the resident experts and computes the rest on the CPU at the same
+            // time.  This arm gives the CPU its activation and original picks before the slot launches and then
+            // drains the pool while those launches run.  Arithmetic and the final sum order are unchanged.
+            if (slots_overlap) ids_cpu = ids_early;   // the same picks copied once above, with h_host and s.act
+            // The slot MMVQ is one selected launch per matrix, the same batched form PolyStrata uses: the slots
+            // are the weight offsets and all K picks go through the device zero slot when they are not resident.
+            std::copy(s.slot_ids.begin(), s.slot_ids.end(), s.slot_ids_stable.begin());
             auto enqueue_slots = [&] {
                 KC(cudaMemcpyAsync(s.slot_ids_d, s.slot_ids_stable.data(), (size_t) K * sizeof(int),
                                    cudaMemcpyHostToDevice, slot_st));
@@ -3907,7 +3919,6 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 }
             };
             if (e.counters && slot_overlap_early) KC(cudaEventRecord(s.expert_start, slot_st));
-            const bool compact_res = dec_compact_res_on();
             if (slot_q8k) {
                 namespace qk = strata::kolibri::stream;
                 namespace a1 = strata::kolibri::a1;
@@ -4067,13 +4078,14 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
             } else {
                 enqueue_slots();
             }
+            }
             if (e.transfer && np_option("STRATA_KOLIBRI_OVERLAP_HITS", 2)) {
                 e.transfer->wait_on(g_st);   // resident work ran while spill weights transferred
                 if (st != g_st) e.transfer->wait_on(st);
             }
             // The serial overflow path reuses g_q8. Wait on the actual resident stream before
             // it can overwrite that workspace, including when the resident work is a graph.
-            if (!slots_overlap) KC(cudaStreamSynchronize(slot_st));
+            if (arm_slots && !slots_overlap) KC(cudaStreamSynchronize(slot_st));
             float* yc;
             bool zero_used = false;
             if (e.cpu_threads > 0 && b.pool_ok) {   // the pool's own capability, not the GPU's (see LayerBlobs)
@@ -4098,7 +4110,8 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 std::memset(cpu_rows, 0, (size_t) K * N * sizeof(float));
                 std::vector<int> sels;
                 // slot_ids == S is the device zero slot: this pick was not served by the GPU cache.
-                for (int k = 0; k < K; ++k) if (s.slot_ids[(size_t) k] == S) sels.push_back(k);
+                if (arm_slots) { for (int k = 0; k < K; ++k) if (s.slot_ids[(size_t) k] == S) sels.push_back(k); }
+                else { for (int k = 0; k < K; ++k) if (g_ids_host[k] >= S) sels.push_back(k); }   // as shipped
                 if ((mixed_exec || one_queue) && !shexp_done) {
                     static bool mixed_announced = false;
                     if (!mixed_announced) {
@@ -5446,8 +5459,8 @@ static const int grp_max = [] {
                         // product needs no expert stride at all (measured defect: experts 1..n of a 16-expert group came
                         // back NaN, ledger §P4).
                         
-                        const bool mmq_pipe = env_on_default_on("STRATA_KOLIBRI_MMQ_PIPE") && env_on_default_on("STRATA_KOLIBRI_MMQ_DMA");
-                        static const bool pf_slotsrc = env_on_default_on("STRATA_KOLIBRI_PF_SLOTSRC");
+                        const bool mmq_pipe = env_on("STRATA_KOLIBRI_MMQ_PIPE") && env_on("STRATA_KOLIBRI_MMQ_DMA");  // port: env-only; the shipped default is the gather staging path
+                        static const bool pf_slotsrc = env_on("STRATA_KOLIBRI_PF_SLOTSRC");   // port: env-only; prefill reads experts from the pinned table as shipped
                         const bool slot_source = pf_slotsrc && b.dev && e.slots > 0 &&
                             e.slot_of.size() == (size_t) (e.per_layer ? g.n_layers : 1) * g.n_expert;
                         auto prefill_slot = [&](int id) {
@@ -5536,7 +5549,7 @@ static const int grp_max = [] {
                                 source_slots[q] = prefill_slot(id);
                                 grp.blob[q] = prefill_blob(id, source_slots[q]);
                             }
-                            if (env_on_default_on("STRATA_KOLIBRI_MMQ_DMA")) {
+                            if (env_on("STRATA_KOLIBRI_MMQ_DMA")) {   // port: env-only
                                 for (int q = 0; q < gn; ++q) {
                                     const uint8_t* src = grp.blob[q];
                                     const auto kind = source_slots[q] >= 0 ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
@@ -6269,7 +6282,7 @@ void init_scratch(const Engine& e, Scratch& s) {
             KC(cudaMalloc(&s.mmq_gu_stage2, 16 * gu_max + 8192));
             KC(cudaMalloc(&s.mmq_d_stage2, 16 * d_max + 8192));
             if (const int slots = pf_pair_cache_slots(); slots > 0 &&
-                env_on_default_on("STRATA_KOLIBRI_MMQ_PIPE") && env_on_default_on("STRATA_KOLIBRI_MMQ_DMA")) {
+                env_on("STRATA_KOLIBRI_MMQ_PIPE") && env_on("STRATA_KOLIBRI_MMQ_DMA")) {   // port: env-only
                 size_t max_stride = 0;
                 for (const auto& blob : e.blobs) max_stride = std::max(max_stride, blob.stride);
                 KC(cudaMalloc((void**) &s.mmq_pair_cache, (size_t) slots * max_stride));
