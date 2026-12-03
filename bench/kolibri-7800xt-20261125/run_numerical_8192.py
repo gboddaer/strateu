@@ -65,6 +65,7 @@ def main() -> int:
         swaps = ('0', '0', '0')
     if a.arm == 'd-packed':
         env['STRATA_KOLIBRI_ATTN_PACKED'] = '1'  # current default is full layers only
+        env['STRATA_KOLIBRI_PF_HOT_FEED'] = '1'  # the campaign D arm ran with prefill hot-feed default-on
     if a.packed_min_layer is not None:
         env['STRATA_KOLIBRI_ATTN_PACKED_MIN_LAYER'] = str(a.packed_min_layer)
     if a.attn_tile_rows is not None:
