@@ -95,6 +95,14 @@ float f16_to_f32(uint16_t h) {                                           // exac
     return f;
 }
 
+// A difference of only the sign of zero is numerically no difference: both
+// values compare equal and neither changes a dot product's value.  The HIP
+// __float2half_rn path can canonicalise -0 to +0, so count that separately
+// instead of treating it as a conversion error.
+bool is_signed_zero(uint16_t a, uint16_t b) {
+    return a != b && (a & 0x7fffu) == 0 && (b & 0x7fffu) == 0 && ((a ^ b) == 0x8000u);
+}
+
 // splitmix64: the same fixtures on every platform and compiler
 struct Rng {
     uint64_t s;
@@ -220,7 +228,7 @@ int selftest() {
         cudaFree(d_f);
         cudaFree(d_h);
 
-        long long f32_bad = 0, h_vs_gpu_bad = 0, h_vs_cpu_bad = 0, rounded = 0, subnormal = 0, zeros = 0;
+        long long f32_bad = 0, h_vs_gpu_bad = 0, h_vs_cpu_bad = 0, signed_zero = 0, rounded = 0, subnormal = 0, zeros = 0;
         double worst_rel = 0, worst_ulp = 0;
         for (size_t i = 0; i < ref.size(); ++i) {
             const double e = std::fabs((double) gf[i] - ref[i]);
@@ -229,10 +237,15 @@ int selftest() {
             worst_rel = (std::max)(worst_rel, rel);
             const uint16_t want_gpu = f32_to_f16_rne(gf[i]);
             const uint16_t want_cpu = f32_to_f16_rne(ref[i]);
-            if (gh[i] != want_gpu) ++h_vs_gpu_bad;
-            if (gh[i] != want_cpu) ++h_vs_cpu_bad;
-            const double ulp = std::fabs((double) (int) gh[i] - (double) (int) want_gpu);
-            worst_ulp = (std::max)(worst_ulp, ulp);
+            if (gh[i] != want_gpu) {
+                if (is_signed_zero(gh[i], want_gpu)) ++signed_zero;
+                else ++h_vs_gpu_bad;
+            }
+            if (gh[i] != want_cpu && !is_signed_zero(gh[i], want_cpu)) ++h_vs_cpu_bad;
+            if (!is_signed_zero(gh[i], want_gpu)) {
+                const double ulp = std::fabs((double) (int) gh[i] - (double) (int) want_gpu);
+                worst_ulp = (std::max)(worst_ulp, ulp);
+            }
             if (f16_to_f32(want_cpu) != ref[i]) ++rounded;                  // the conversion was not exact
             if ((want_cpu & 0x7c00u) == 0 && (want_cpu & 0x3ffu) != 0) ++subnormal;
             if (ref[i] == 0.0f) ++zeros;
@@ -243,10 +256,10 @@ int selftest() {
         const bool ok = f32_bad == 0 && h_vs_gpu_bad == 0;
         if (!ok) ++fails;
         std::printf("selftest: %-26s %d x %d  f32 vs CPU %s (%lld off, worst rel %.2e);  "
-                    "f16 vs RNE(GPU f32) %s (%lld off, worst %g ulp);  f16 vs RNE(CPU f32) %lld off;  "
+                    "f16 vs RNE(GPU f32) %s (%lld off, %lld signed-zero, worst %g ulp);  f16 vs RNE(CPU f32) %lld off;  "
                     "rounded %lld, subnormal %lld, zeros %lld\n",
                     fx.name, fx.rows, fx.cols, f32_bad ? "FAIL" : "ok", f32_bad, worst_rel,
-                    h_vs_gpu_bad ? "FAIL" : "ok", h_vs_gpu_bad, worst_ulp, h_vs_cpu_bad, rounded, subnormal,
+                    h_vs_gpu_bad ? "FAIL" : "ok", h_vs_gpu_bad, signed_zero, worst_ulp, h_vs_cpu_bad, rounded, subnormal,
                     zeros);
         if (fx.quants_zero && fx.d == 0.0f && zeros != (long long) ref.size()) {
             std::printf("selftest: %s FAILED - a zero block did not produce all zeros\n", fx.name);
@@ -280,7 +293,8 @@ int selftest() {
         cudaMemcpy(slice.data(), d_h, slice.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
         long long slice_bad = 0;
         for (size_t i = 0; i < slice.size(); ++i)
-            if (slice[i] != f32_to_f16_rne(ref[cols + i])) ++slice_bad;   // ref row 1 onward, contiguous
+            if (slice[i] != f32_to_f16_rne(ref[cols + i]) &&
+                !is_signed_zero(slice[i], f32_to_f16_rne(ref[cols + i]))) ++slice_bad;   // ref row 1 onward, contiguous
         std::printf("selftest: %-26s row slice row0=1 rows=2  %s (%lld off)\n", "Q6_K", slice_bad ? "FAIL" : "ok",
                     slice_bad);
         if (slice_bad) ++fails;
@@ -295,7 +309,8 @@ int selftest() {
             for (int c = 0; c < ld; ++c) {
                 const uint16_t got = strided[(size_t) r * ld + c];
                 if (c < cols) {
-                    if (got != f32_to_f16_rne(ref[(size_t) r * cols + c])) ++stride_bad;
+                    const uint16_t want = f32_to_f16_rne(ref[(size_t) r * cols + c]);
+                    if (got != want && !is_signed_zero(got, want)) ++stride_bad;
                 } else if (got != 0xabcdu) {
                     ++pad_bad;
                 }

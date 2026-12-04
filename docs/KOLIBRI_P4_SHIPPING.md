@@ -112,6 +112,55 @@ reproduced UI failure is `FolderStep::test_default_folder_and_free_space_and_cha
 The packaging/tuning subset above passed. No CUDA, SYCL, Windows or non-gfx1201 hardware validation was performed;
 the new automatic default is restricted to Linux gfx1201. No performance result is claimed for another backend.
 
+## gfx1101 (RX 7800 XT) record - 3 December 2026
+
+This record was produced on the campaign box (Ryzen 9 7950X3D-class host, Radeon RX 7800 XT 16 GB, Linux,
+ROCm 7.2.2, hipBLASLt 100202, `Kolibri-1-Q4_K_M`, engine at `p4-gfx1101-default`). Nothing was promoted: the
+automatic P4 default remains Linux gfx1201, and on gfx1101 the default path remains the CPU pool.
+
+**What the opt-in requires on gfx1101.** All three pieces were validated on the merged `main`-lineage binary:
+
+1. `STRATA_KOLIBRI_PF_MMQ=1` (the arch gate at `src/kolibri/kolibri_engine.cu:2697-2712` auto-selects P4 on
+   gfx1201 only; on gfx1101 the env flag engages the MMQ arm).
+2. `STRATA_MMQ_KQ=1` — the K-quant MMQ products are a runtime opt-in (`src/prefill/moe_mmq.cu`, `kq_ok()`);
+   without it the Q4_K gate/up and Q6_K down products silently take the pool. This piece was missing from
+   every campaign run on this box (see the erratum below).
+3. A tuning table for the shared expert's fp16 gate/up shape. The packaged route reads
+   `<binary dir>/tuning/<arch>-hipblaslt-<hipBLASLt version>.txt` exactly (`src/prefill/gemm.cu`,
+   `own_tuning_dir`), so the in-repo table travels as `tools/hip/gfx1101-hipblaslt-100202.txt` and is staged
+   under that name; experiment-named copies are found by `STRATA_HIPBLASLT_TUNING` only.
+
+**Measured prefill speed, engine-reported cumulative `PFchunk` (same box, same day, same chunking):**
+
+| arm | tokens | engine PFchunk ms | rate |
+|---|---:|---:|---:|
+| MMQ (opt-in, table + `MMQ_KQ=1`) | 511 | 4,223 | 121 tok/s |
+| MMQ (opt-in) | 8,190 | 49,109 | 167 tok/s |
+| CPU pool (the default; campaign records) | 8,190 | ~26,300 | ~311 tok/s |
+
+The host CPU is fast enough that the pool beats the tensor-unit prefill by about 2x at 8K. Per
+`KOLIBRI_ACCURACY_POLICY.md` ("a qualified numerical change still needs a demonstrated performance gain"),
+the gfx1101 arch gate was **reverted**; the table and this recipe ship as the opt-in path only. A user who
+still wants the CPU freed (for example to give another process the cores) can opt in knowing the prefill
+cost. MMQ prefill arithmetic differs from the pool (the gfx1201 screens measured KL 0.00236 versus the
+pool's 0.00278 against llama.cpp), so an opt-in run's full-logit dumps do not match a pool run's; the P4
+gate (`pf_gate.sh`, MMQ profile) plus repeatability runs are required before anyone relies on them.
+
+**Erratum on the campaign record.** Re-reading the campaign stderr with the exact marker
+(`strata-kolibri: MMQ active (direct shared-expert tuning verified)`) shows that no Q4_K_M campaign run on
+gfx1101 ever printed it: with `STRATA_KOLIBRI_PF_MMQ=1` set but `MMQ_KQ` not set, the setup lines printed
+and every layer-chunk silently took the pool. The five runs with the marker (`mixed-auto-c1`, `defer-*`,
+`exact-q8-8k/0-0/1-1`) predate or sit outside the retained-references set. All prefill numbers quoted for
+this box in the campaign report are therefore **pool** arithmetic, which is now the disclosed reading, and
+the preserved reference dumps were produced on the pool path (so no exactness conclusion changes).
+
+**Evidence:** `bench/kolibri-7800xt-20261125/p4-gfx1101-lift/` — `dprobe1/dprobe2-packaged/mmq8k.*.log`
+(the three validated probes: env table, packaged-named table, scale run), `env-mmq*`/`auto-mmq*`
+(the pool-vs-pool forced pair with its config-divergence disclosure), `exactness-verdict.json`,
+`ledger-*` (bench_p4 attempts: the default arm correctly flagged the silent fallback; the pool arm hit the
+600-second engine timeout after a driver wedge — the box was rebooted and the ledger rows were not
+reproduced), plus `run.sh`/`probes.sh`/`debugprobes.sh` as the attempt record.
+
 ## Packaging
 
 The HIP release recipe accepts **`KOLIBRI=1`** to build, collect dependencies for, and include `strata-kolibri` beside
