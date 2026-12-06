@@ -29,6 +29,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/dequant_bf16.hpp"   // S7 dense-fp16 cache: dequant_f16 (Q4_K blocks -> FP16 bits on device)
 #include "strata/kernels/kolibri_window.hpp"
 #include "strata/kernels/kolibri_hot_policy.hpp"   // hot_due / hot_round: the residency round's arithmetic (host-only)
@@ -55,8 +56,9 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/hipblaslt_policy.hpp"   // why the prompt MMQ path is off (pure, tested on CPU)
 #include <cuda_fp16.h>
+#include "packed_attention.cuh"
 #include "kv_int8.cuh"
-#include "kq_a1.cuh"
+#include "expert_stream_kernels.cuh" // Q8_K dots and hidden quantization shared with streamed prefill
 #include "prefix_cache.hpp"
 
 #include <algorithm>
@@ -125,8 +127,33 @@ static inline bool env_on(const char* name) {
 // S8b/B1: the vectorized F32 decode gemv (the router).  Declared here because `gemv` (the dispatcher) is far above the
 // per-feature gates; bitwise by construction, env-gated until measured.
 // A2b: the two-chunk prefill wavefront.  Step 1 allocates the second activation set and changes no scheduling.
-static inline bool pf_pipe_on() { return env_on("STRATA_KOLIBRI_PF_PIPE"); }
-
+// Port note (tier-2 certificate): the candidate tree ran STRATA_KOLIBRI_SLOTS_OVERLAP default-on. The
+// shipped default must stay bit-identical, so the CPU/slot overlap defaults on only when an arm that
+// requires it is engaged (DEC_ONE_QUEUE or SLOT_Q8K); an explicit env value always wins, including 0.
+static inline bool slots_overlap_on() {
+    if (std::getenv("STRATA_KOLIBRI_SLOTS_OVERLAP") != nullptr) return env_on("STRATA_KOLIBRI_SLOTS_OVERLAP");
+    return env_on("STRATA_KOLIBRI_DEC_ONE_QUEUE") || env_on("STRATA_KOLIBRI_SLOT_Q8K");
+}
+static inline bool pf_hot_feed_on() {
+    // Port note (tier-2 certificate): the candidate tree default-fed the resident policy during prefill; the
+    // shipped default does not. Off unless the env is explicitly 1 (set it in the arm recipe to reproduce the
+    // campaign's D arm); =1 feeds the resident-expert policy between prefill chunks.
+    return env_on("STRATA_KOLIBRI_PF_HOT_FEED");
+}
+static inline bool pf_layer_pair_on() {
+    // The tested configuration is MMQ prefill: two chronological subchunks share staged experts at each layer.
+    // Automatic pairing is scoped to an explicit STRATA_KOLIBRI_PF_MMQ=1 so pool/partial prefill keeps its old
+    // allocation and semantics. An explicit pair setting still wins either way; =0 restores the single chunk.
+    // Port note (tier-2 certificate): the candidate tree auto-enabled layer-pair whenever PF_MMQ was on;
+    // the shipped default keeps single-chunk prefill. Explicit STRATA_KOLIBRI_PF_LAYER_PAIR=1 engages it.
+    return env_on("STRATA_KOLIBRI_PF_LAYER_PAIR");
+}
+static inline int pf_pair_cache_slots() {
+    if (!pf_layer_pair_on()) return 0;
+    const char* v = std::getenv("STRATA_KOLIBRI_MMQ_PAIR_CACHE");
+    return v ? std::clamp(std::atoi(v), 0, 384) : 192;
+}
+static inline bool pf_pipe_on() { return env_on("STRATA_KOLIBRI_PF_PIPE") || pf_layer_pair_on(); }
 // G1 (plan docs/superpowers/plans/2026-10-24-kolibri-pf-partial-sums.md): the prefill partial-sum path.  Opt-in;
 // unset, every byte of the default path is what it was.  Refused together with PF_PIPE at startup (see the check
 // in the config print): the resident rows live in one Scratch-wide buffer (s.res_ey) and the partial ring is
@@ -553,9 +580,14 @@ struct Engine {
         // S6: the decode's per-layer segments, ns (env-gated by STRATA_KOLIBRI_DEC_PHASES): the pre-expert
         // chain, the ids+h D2H wait, the pool call, and the post-expert chain - the decode's 47 ms/token split.
         long long dec_pre_ns = 0, dec_d2h_ns = 0, dec_pool_ns = 0, dec_post_ns = 0, dec_layers = 0;
+        long long dec_pick_wait_ns = 0, dec_pick_sync_ns = 0, dec_slot_wait_ns = 0, dec_pick_to_expert_ns = 0;
+        long long dec_pick_samples = 0, dec_slot_samples = 0, dec_publish_samples = 0, dec_publish_ns = 0;
+        long long dec_q8k_pool_ns = 0, dec_q8k_tail_ns = 0, dec_q8k_samples = 0;
+    long long dec_pre_gpu_ns = 0, dec_dispatch_ns = 0, dec_expert_gpu_ns = 0, dec_post_gpu_ns = 0;
         // S7: the PREFILL's per-layer segments, ns (the ATTN_PHASES gate): dense GEMMs, attention, the expert
         // leg (GPU grouped + CPU pool), and the layer's other kernels - the pp512 breakdown.
         long long pf_dense_ns = 0, pf_attn_ns = 0, pf_exp_ns = 0, pf_other_ns = 0, pf_layers = 0;
+        long long pf_cpu_prep_calls = 0, pf_cpu_prep_bytes = 0, pf_mmq_layers = 0;
         // The tail marks: the region between pf_other (the pool drain) and the next layer had NO mark, which is where
         // pp512's ~1670 ms of unattributed time lives - the scatter + H2D, the shared expert, and the MoE sum + residual.
         long long pf_post_ns = 0, pf_shx_ns = 0, pf_tail_ns = 0;
@@ -961,6 +993,25 @@ __global__ void k_rms_add(const float* xin, const float* w, float* acc, int n, f
     s = block_sum(s, sh);
     const float r = 1.0f / sqrtf(s / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) ag[i] += xg[i] * r * (w ? w[i] : 1.0f);
+}
+// Two adjacent sandwich norms: the post-attention residual+norm, then the FFN norm of that result.  Same block
+// reduce and per-element expressions as k_rms_add followed by k_rms; the barrier replaces the kernel boundary.
+__global__ void k_rms_add_rms(const float* xin, const float* w1, float* acc, const float* w2, float* y, int n, float eps) {
+    __shared__ float sh[kThreads];
+    const float* xg = xin + (size_t) blockIdx.x * n;
+    float* ag = acc + (size_t) blockIdx.x * n;
+    float* yg = y + (size_t) blockIdx.x * n;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xg[i] * xg[i];
+    s = block_sum(s, sh);
+    const float r = 1.0f / sqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ag[i] += xg[i] * r * (w1 ? w1[i] : 1.0f);
+    __syncthreads();
+    s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += ag[i] * ag[i];
+    s = block_sum(s, sh);
+    const float r2 = 1.0f / sqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yg[i] = ag[i] * r2 * (w2 ? w2[i] : 1.0f);
 }
 static inline dim3 grid1(int64_t n, int block = kThreads) { return dim3((unsigned) ((n + block - 1) / block)); }
 __device__ float block_max(float v, float* sh) {
@@ -1527,6 +1578,23 @@ __global__ void k_moe_sum2(float* moe, const float* y, const float* yc, const fl
     float acc = ys[i];
     for (int s = 0; s < k; ++s) acc += w[s] * (y[(size_t) s * n + i] + yc[(size_t) s * n + i]);
     moe[i] = acc;
+}
+
+// One block: the slots MoE sum followed by the post-FFN residual norm. The per-element expression and the
+// reduction order are the same as k_moe_sum2 + k_rms_add; only the kernel boundary disappears.
+__global__ void k_moe_sum2_rms_add(float* moe, const float* y, const float* yc, const float* w, int k,
+                                   const float* ys, int n, const float* w2, float* acc, float eps) {
+    __shared__ float sh[kThreads];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = ys[i];
+        for (int j = 0; j < k; ++j) v += w[j] * (y[(size_t) j * n + i] + yc[(size_t) j * n + i]);
+        moe[i] = v;
+        s += v * v;
+    }
+    s = block_sum(s, sh);
+    const float r = 1.0f / sqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += moe[i] * r * (w2 ? w2[i] : 1.0f);
 }
 __device__ void k_attn_prep_body(const float* qx, const float* kx, const float* vx, const float* qw, const float* kw,
                             float* q, __half* kc, __half* vc, int H, int D, int pos, int64_t swa, int ctx, float base,
@@ -2109,6 +2177,7 @@ float* dalloc(size_t n) {
 }
 
 void* g_q8 = nullptr;            // the q8_1 activation buffer the native mmvq path quantizes x into
+void* g_q8_slots = nullptr;      // the slot graph's own q8_1 buffer: it can run beside the shared expert
 bool g_expert_no_pin = false;    // --expert-no-pin: the selected-MMVQ gate covers this mode only
 std::vector<int> g_ids_host;     // the router's picks, on the host (the native path indexes experts per selection)
 constexpr size_t kActBuf = 1 << 16;
@@ -2130,21 +2199,22 @@ void gemv_f16(const Dense& w, const __half* x, float* y, cudaStream_t st = 0) {
 }
 
 void gemv(const Dense& w, const float* x, float* y, const int* ids, int n_sel, size_t x_stride, const uint8_t* base,
-          size_t eb, cudaStream_t st);
+          size_t eb, cudaStream_t st, const void* xq8);
 
 /// S6: the decode's dense call: the fp16 path when the weight has its pre-dequantized fp16 copy (and the
 /// caller has the fp16 x ready), else the exact current path.  env STRATA_KOLIBRI_DEC_F16 gates the route.
-void gemv_dec(const Dense& w, const float* x, const __half* x16, float* y, cudaStream_t st = 0) {
+void gemv_dec(const Dense& w, const float* x, const __half* x16, float* y, cudaStream_t st = 0,
+              const void* xq8 = nullptr) {
     static const bool on = env_on("STRATA_KOLIBRI_DEC_F16");
     if (on && w.f16 && x16) {
         gemv_f16(w, x16, y, st);
         return;
     }
-    gemv(w, x, y, nullptr, 1, 0, nullptr, 0, st);
+    gemv(w, x, y, nullptr, 1, 0, nullptr, 0, st, xq8);
 }
 
 void gemv(const Dense& w, const float* x, float* y, const int* ids, int n_sel, size_t x_stride, const uint8_t* base,
-          size_t eb, cudaStream_t st = 0) {
+          size_t eb, cudaStream_t st = 0, const void* xq8 = nullptr) {
     const int n_in = (int) w.shape[0], n_out = (int) w.shape[1];
     const uint8_t* W = base ? base : w.d;
     const bool quant = w.type == T_Q8_0 || w.type == T_Q4_K || w.type == T_Q5_K || w.type == T_Q6_K;
@@ -2155,13 +2225,34 @@ void gemv(const Dense& w, const float* x, float* y, const int* ids, int n_sel, s
     const cudaStream_t qst = st != 0 ? st : g_st;
     if (quant) {
         const int cols = x_stride ? n_sel : 1;
-        strata::kernels::native_quantize_q8_1(x, g_q8, n_in, cols, qst);
+        const char* xq = (xq8 && n_sel == 1) ? (const char*) xq8 : (const char*) g_q8;
+        if (!xq8 || n_sel != 1) strata::kernels::native_quantize_q8_1(x, g_q8, n_in, cols, qst);
         const size_t qb = strata::kernels::native_q8_1_bytes(n_in, 1);
         // Kolibri selects the exact multi-selection dispatch by default; STRATA_KOLIBRI_MMVQ_SELECTED=0 is the A/B arm.
         static const bool selected_on = env_on_default_on("STRATA_KOLIBRI_MMVQ_SELECTED");
+        static const bool slots_on = env_on("STRATA_MMVQ_SLOTS");
+        if (slots_on && ids && n_sel >= 2 && n_sel <= strata::kernels::kMmvqSlotsMax &&
+            (int) g_ids_host.size() >= n_sel) {
+            strata::kernels::MmvqSlots slots{};
+            for (int s = 0; s < n_sel; ++s) {
+                slots.w[s] = W + (size_t) g_ids_host[(size_t) s] * eb;
+                slots.x[s] = xq + (x_stride ? (size_t) s * qb : 0);
+                slots.y[s] = y + (size_t) s * n_out;
+            }
+            if (strata::kernels::native_mmvq_slots(w.type, slots, n_sel, n_in, n_out, qst)) {
+                static bool traced = false;
+                if (!traced) {
+                    traced = true;
+                    std::fprintf(stderr, "strata-kolibri: MMVQ slots n=%d n_in=%d n_out=%d wide=%d\n",
+                                 n_sel, n_in, n_out, int(strata::kernels::native_mmvq_slots_wide()));
+                }
+                KC(cudaGetLastError());
+                return;
+            }
+        }
         if (selected_on && g_expert_no_pin && ids && n_sel >= 2 && n_sel <= 8 &&
             (int) g_ids_host.size() >= n_sel &&
-            strata::kernels::native_mmvq_selected(w.type, W, eb, g_ids_host.data(), g_q8, x_stride ? qb : 0,
+            strata::kernels::native_mmvq_selected(w.type, W, eb, g_ids_host.data(), xq, x_stride ? qb : 0,
                                                   y, n_in, n_out, n_sel, qst)) {
             static bool traced = false;
             if (!traced) {
@@ -2174,7 +2265,7 @@ void gemv(const Dense& w, const float* x, float* y, const int* ids, int n_sel, s
         }
         for (int sel = 0; sel < n_sel; ++sel) {
             const uint8_t* we = W + (ids ? (size_t) g_ids_host[(size_t) sel] * eb : 0);
-            strata::kernels::native_mmvq(w.type, we, (const char*) g_q8 + (x_stride ? (size_t) sel * qb : 0),
+            strata::kernels::native_mmvq(w.type, we, xq + (x_stride ? (size_t) sel * qb : 0),
                                          y + (size_t) sel * n_out, n_in, n_out, 1, qst);
         }
         KC(cudaGetLastError());
@@ -2209,6 +2300,33 @@ void gemv(const Dense& w, const float* x, float* y, const int* ids, int n_sel, s
         std::exit(1);
     }
     KC(cudaGetLastError());
+}
+
+/// The slot GEMM with the slot indices in device memory, so the launch can be recorded once and replayed
+/// after the host updates that buffer.  Arithmetic is the same selected/slots kernel.
+static bool gemv_ids(const Dense& w, const float* x, float* y, const int* ids_dev, int n_sel, size_t x_stride,
+                     const uint8_t* base, size_t eb, cudaStream_t st, const void* xq8 = nullptr) {
+    const int n_in = (int) w.shape[0], n_out = (int) w.shape[1];
+    const uint8_t* W = base ? base : w.d;
+    const bool quant = w.type == T_Q8_0 || w.type == T_Q4_K || w.type == T_Q5_K || w.type == T_Q6_K;
+    if (!quant || ids_dev == nullptr) return false;
+    const cudaStream_t qst = st != 0 ? st : g_st;
+    const int cols = x_stride ? n_sel : 1;
+    void* xq = xq8 ? (void*) xq8 : (g_q8_slots ? g_q8_slots : g_q8);
+    if (!xq8) strata::kernels::native_quantize_q8_1(x, xq, n_in, cols, qst);
+    const size_t qb = strata::kernels::native_q8_1_bytes(n_in, 1);
+    strata::kernels::MmvqIds ids{};
+    ids.base = W;
+    ids.weight_stride = eb;
+    ids.ids = (const int32_t*) ids_dev;
+    ids.x = xq;
+    ids.x_stride = x_stride ? qb : 0;
+    ids.x_every = 1;
+    ids.y = y;
+    ids.y_stride = (size_t) n_out;
+    if (!strata::kernels::native_mmvq_ids(w.type, ids, n_sel, n_in, n_out, qst)) return false;
+    KC(cudaGetLastError());
+    return true;
 }
 
 /// A2b: everything a prefill chunk owns that a second chunk would collide with.  Two of these are allocated (act1 is the
@@ -2294,6 +2412,7 @@ struct Scratch {
     float* att_pair_weights = nullptr;
     float* att_pair_sums = nullptr;
     char* dec_q8_h = nullptr;      // shared Q8_1 image of the FFN-normalized layer input
+    float* att_packed = nullptr;   // opt-in decode: normalized position-major weights
     char* dec_q8_ff = nullptr;   // compact resident batch: K rows of the FF activation
     __half* dec_h16 = nullptr;    // S6: the decode's fp16 activation copies (for the fp16 dense gemv)
     // K29: the residency path's own fp16 buffers - h's copy and the SwiGLU output.  They must NOT be dec_h16/dec_h16's
@@ -2306,6 +2425,12 @@ struct Scratch {
     __half* dec_att16 = nullptr;
     float* zero_yc = nullptr;     // opt-in immutable K*N zero buffer for the skip-zero-overflow path
     int* ids;
+    int* ids_pin = nullptr;   // pinned pick readback: an "async" D2H into pageable memory is not async
+    int* slot_ids_d = nullptr;              // slot indices for native_mmvq_ids (device; a graph copies the stable host list into it)
+    std::vector<int> slot_ids_stable;       // stable host pointer for the graph's id copy
+    cudaEvent_t pick_done = nullptr, slot_done = nullptr, expert_start = nullptr, pick_ready = nullptr;
+    cudaEvent_t cpu_copy_done = nullptr;
+    cudaEvent_t layer_start = nullptr, pre_done = nullptr, expert_done = nullptr, post_done = nullptr;   // slot path: wait for the copy / expert graph only
     std::vector<__half*> kc, vc;   // S3: FP16 KV -- half the bytes/token and half the prefill traffic
     strata::kolibri::prefix::Cache prefix_cache;
     std::vector<strata::kolibri::prefix::Span> prefix_spans;
@@ -2769,8 +2894,9 @@ std::string L(int64_t l, const char* s) { return "blk." + std::to_string(l) + ".
 /// the GPU's socket = 47.7 GB/s = 71.6 tok/s; one core = 7.3 GB/s; 48 workers on one socket collapse to
 /// 4.5 GB/s, so --cpu-threads belongs near 24 on node 0, not at 56.
 void pool_experts(const Engine& e, const LayerBlobs& b, Scratch& s, const std::vector<int>& ids_host,
-                  const std::vector<int>& sels) {
+                  const std::vector<int>& sels, float* output = nullptr) {
     if (sels.empty() || !e.epool) return;
+    if (!output) output = s.ey_h;
     const int64_t N = e.g.n_embd;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs(sels.size());
     for (size_t j = 0; j < sels.size(); ++j) {
@@ -2778,7 +2904,7 @@ void pool_experts(const Engine& e, const LayerBlobs& b, Scratch& s, const std::v
         jobs[j].blob = b.table + (size_t) ids_host[sel] * b.stride;
         jobs[j].nt = 1;
         jobs[j].nact[0] = s.act;                       // the layer's quantized activation, shared read-only
-        jobs[j].out[0] = s.ey_h + (size_t) sel * N;    // unweighted; k_moe_sum2 applies the router weight
+        jobs[j].out[0] = output + (size_t) sel * N;    // unweighted; k_moe_sum2 applies the router weight
     }
     e.epool->run_split_multi_native(b.fmt, jobs.data(), (int) sels.size());
 }
@@ -2892,6 +3018,12 @@ static bool dec_arms_resolve(const char* why) {
         }
     }
     if (rejected) return false;
+    if (env_on("STRATA_KOLIBRI_DEC_ONE_QUEUE")) {
+        // One-queue owns the expert schedule; handoff and graph segments are incompatible.
+        g_dec_arms.handoff = false;
+        g_dec_arms.graph = false;
+        g_dec_arms.token = false;
+    }
     if (why != nullptr) {
         std::fprintf(stderr, "kolibri: decode acceleration off (%s); running the plain decode path\n", why);
         return true;
@@ -2957,6 +3089,20 @@ static DecGraphArm& dec_graph_arm(int64_t n_layers) {
         a.post_graph.assign((size_t) n_layers, nullptr);
     }
     return a;
+}
+
+/// One recorded graph per layer for the slot path's Q4_K/Q6_K launches.  The slot ids are copied into a
+/// device buffer by the graph itself, so replay uses the current picks without recapturing.
+static std::vector<cudaGraphExec_t>& slot_graphs(int64_t n_layers) {
+    static std::vector<cudaGraphExec_t> g;
+    if (g.empty()) g.assign((size_t) n_layers, nullptr);
+    return g;
+}
+
+static cudaStream_t slot_graph_stream() {
+    static cudaStream_t s = nullptr;
+    if (s == nullptr) KC(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    return s;
 }
 
 /// Capture `body` on `stream` and instantiate it.  Any failure is fatal and named: a half-captured graph that was
@@ -3089,7 +3235,7 @@ static bool handoff_wait(const uint32_t* h_seq, uint32_t want, int timeout_ms) {
 // (the swap policy's).  Called once per prompt, before the post-prompt round; the caller clears touch_hist afterwards,
 // because the prefill path only increments it and a second request would otherwise count the first one again.
 static void hot_absorb_prompt(Engine& e) {
-    if (!e.hot_on || e.touch_hist.empty()) return;
+    if (!e.hot_on || e.touch_hist.empty() || (e.slots > 0 && e.prefill > 0 && pf_hot_feed_on())) return;   // fed per chunk already
     const int64_t n_exp = (int64_t) e.g.n_expert;
     for (size_t l = 0; l < e.touch_hist.size(); ++l) {
         const std::vector<uint64_t>& h = e.touch_hist[l];
@@ -3179,12 +3325,93 @@ static std::vector<int> np_admit(const Engine& e, int64_t layer, const std::vect
     return admitted;
 }
 
+static inline bool dec_fuse_pre_norm_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_FUSE_PRE_NORM");
+    return on;
+}
+// One launch for the slots MoE sum and the post-FFN residual norm; same per-element expression and block reduction.
+static inline bool dec_fuse_moe_rms_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_FUSE_MOE_RMS");
+    return on;
+}
+static inline bool dec_cross_norm_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_CROSS_NORM");
+    return on;
+}
+
+static inline bool dec_compact_res_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_COMPACT_RES");
+    return on;
+}
+
+static inline int packed_attention_scope() {
+    const char* v = std::getenv("STRATA_KOLIBRI_ATTN_PACKED_SCOPE");
+    if (!v) return 1;   // safe default: full-attention layers only
+    if (std::strcmp(v, "all") == 0) return 0;
+    if (std::strcmp(v, "full") == 0) return 1;
+    if (std::strcmp(v, "sliding") == 0) return 2;
+    return 1;
+}
+static inline int packed_attention_min_layer() {
+    static const int v = [] {
+        const char* p = std::getenv("STRATA_KOLIBRI_ATTN_PACKED_MIN_LAYER");
+        return p && *p ? std::atoi(p) : 0;
+    }();
+    return v;
+}
+static inline bool packed_attention_layer(bool sliding, int64_t layer) {
+    if (layer < packed_attention_min_layer()) return false;
+    const int scope = packed_attention_scope();
+    return scope == 0 || (scope == 1 && !sliding) || (scope == 2 && sliding);
+}
+
+static inline bool dec_q8_share_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_Q8_SHARE");
+    return on;
+}
+static inline bool dec_slot_reuse_q8_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_SLOT_REUSE_Q8");
+    return on;
+}
+
+static bool dec_one_queue_default(const Engine& e, int ctx) {
+#if defined(__HIPCC__) && defined(__linux__)
+    // Auto-fit was qualified on gfx1101 with up to 12K allocated context.
+    // The long-context auto-fit reserve is still unqualified.
+    if (e.slots >= 0 || ctx > 12288 || env_on("STRATA_KOLIBRI_ATTN_PACKED") ||
+        env_on("STRATA_KOLIBRI_KV_INT8")) return false;
+    int device;
+    hipDeviceProp_t prop{};
+    KC(hipGetDevice(&device));
+    KC(hipGetDeviceProperties(&prop, device));
+    const std::string arch(prop.gcnArchName);
+    return arch.substr(0, arch.find(':')) == "gfx1101";
+#else
+    (void) e;
+    (void) ctx;
+    return false;
+#endif
+}
+
+static inline bool dec_mixed_exec_on() {
+    static const bool on = env_on("STRATA_KOLIBRI_DEC_MIXED_EXEC");
+    return on;
+}
+
 void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t st, float* layers_host) {
+    if (s.one_queue_rows.host && (graph || dec_handoff_on() || dec_graph_on()))
+        throw std::runtime_error("one-queue mixed expert requires legacy eager decode");
+    if (dec_mixed_exec_on() && st != 0) {
+        std::fprintf(stderr, "kolibri: mixed-layer executor requires the legacy decode stream (st == 0); "
+                             "STRATA_KOLIBRI_DEC_STREAM is not supported with it\n");
+        std::exit(2);
+    }
     const auto& g = e.g;
     const int N = (int) g.n_embd, K = (int) e.top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
     const int H = (int) g.n_head, HKV = (int) g.n_head_kv, D = (int) g.head_dim;
     const int B = 256;
     (void) layers_host;
+    if (l == 0) s.cross_norm_ready = false;
     std::chrono::steady_clock::time_point dp0{};
     if (dec_phases_on()) { KC(cudaStreamSynchronize(st)); dp0 = std::chrono::steady_clock::now(); }
 
@@ -3198,8 +3425,21 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
         const __half* ktc = nullptr;
         const __half* vtc = nullptr;
         bool kt_full = false;
-        if (!graph && (size_t) l < s.kt.size() && s.kt[(size_t) l] != nullptr && n_vis <= g_two_pass_max) {
-            kt_full = s.kt_ready[(size_t) l] == 0;
+        const bool packed_attention = s.att_packed && !s.kv_int8 && !graph && !dec_graph_on() && !dec_attn_dp_on();
+        const bool packed_layer = packed_attention && packed_attention_layer(sliding, l);
+        // Capture only requested positions, on eager decode with the ordinary FP16 cache.
+        static const char* probe_dir = std::getenv("STRATA_KOLIBRI_PACKED_PROBE_DIR");
+        static const int probe_pos = [] {
+            const char* p = std::getenv("STRATA_KOLIBRI_PACKED_PROBE_POS");
+            return p ? std::atoi(p) : -1;
+        }();
+        const bool probe_router = probe_dir && s.pos == probe_pos && !s.kv_int8 && !graph && !dec_graph_on() && !dec_attn_dp_on();
+        const bool probe_attention = probe_dir && packed_layer &&
+            ((s.pos == probe_pos && (l == 0 || l == 4)) ||
+             (l == 0 && sliding && g.n_swa > 1 && s.pos >= probe_pos && s.pos <= probe_pos + 20 &&
+              (s.pos % g.n_swa == 0 || s.pos % g.n_swa == g.n_swa - 1)));
+        if ((!packed_layer || probe_attention) && !graph && (size_t) l < s.kt.size() && s.kt[(size_t) l] != nullptr && n_vis <= g_two_pass_max) {
+            kt_full = probe_attention || s.kt_ready[(size_t) l] == 0;
             ktc = s.kt[(size_t) l];
             vtc = s.vt[(size_t) l];
         }
@@ -3208,12 +3448,22 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
         HandoffBuffers* hbp = dec_handoff_on() ? handoff_buffers(N, K) : nullptr;
         bool pre_published = false;
         bool shexp_done = false;
+        const void* hq8 = nullptr;
+        const bool one_queue = s.one_queue_rows.host && e.slots > 0 && b.pool_ok;
+        static const bool slot_q8k = env_on("STRATA_KOLIBRI_SLOT_Q8K");
+        static const bool slot_q8k_batch = env_on("STRATA_KOLIBRI_SLOT_Q8K_BATCH");
+        if (slot_q8k_batch && (!slot_q8k || env_on("STRATA_KOLIBRI_SLOT_Q8K_CHECK")))
+            throw std::runtime_error("batched resident Q8_K requires SLOT_Q8K and excludes per-pick replay");
+        if (slot_q8k && (!one_queue || !dec_stream_on() || e.grouped || e.no_pin || dec_compact_res_on() ||
+                         !slots_overlap_on()))
+            throw std::runtime_error("resident Q8_K requires eager explicit-stream one-queue with CPU overlap");
+        const cudaStream_t expert_st = one_queue ? (st != 0 ? st : g_st) : st;
         auto run_shexp = [&] {
-            gemv_dec(e.dense.at(L(l, "ffn_gate_shexp.weight")), s.h, s.dec_h16, s.sg, st);
-            gemv_dec(e.dense.at(L(l, "ffn_up_shexp.weight")), s.h, s.dec_h16, s.su, st);
-            k_swiglu<<<(FS + B - 1) / B, B, 0, st>>>(s.sg, s.su, s.sh, FS);
-            if (s.dec_h16) k_to_f16<<<dim3((FS + 127) / 128), 128, 0, st>>>(s.sh, s.dec_h16, FS);
-            gemv_dec(e.dense.at(L(l, "ffn_down_shexp.weight")), s.sh, s.dec_h16, s.sy, st);
+            gemv_dec(e.dense.at(L(l, "ffn_gate_shexp.weight")), s.h, s.dec_h16, s.sg, expert_st, hq8);
+            gemv_dec(e.dense.at(L(l, "ffn_up_shexp.weight")), s.h, s.dec_h16, s.su, expert_st, hq8);
+            k_swiglu<<<(FS + B - 1) / B, B, 0, expert_st>>>(s.sg, s.su, s.sh, FS);
+            if (s.dec_h16) k_to_f16<<<dim3((FS + 127) / 128), 128, 0, expert_st>>>(s.sh, s.dec_h16, FS);
+            gemv_dec(e.dense.at(L(l, "ffn_down_shexp.weight")), s.sh, s.dec_h16, s.sy, expert_st);
             shexp_done = true;
         };
         // THE GPU'S HALF OF THE LAYER, up to and including the publication.  One lambda, because the arm captures
@@ -3221,11 +3471,12 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
         // incremental mirror row, which is what a captured graph may contain.  With `steady == false` this is the
         // eager sequence, unchanged, branch for branch.
         auto pre_body = [&](bool steady) {
-        k_rms<<<1, kThreads, 0, st>>>(s.x, e.f32.at(L(l, "attn_norm.weight")), s.h, N, e.eps);
+        if (!(dec_cross_norm_on() && s.cross_norm_ready))
+            k_rms<<<1, kThreads, 0, st>>>(s.x, e.f32.at(L(l, "attn_norm.weight")), s.h, N, e.eps);
         if (s.dec_h16) k_to_f16<<<dim3((N + 127) / 128), 128, 0, st>>>(s.h, s.dec_h16, N);   // S6: the fp16 copy for the dense gemvs
-        gemv_dec(e.dense.at(L(l, "attn_q.weight")), s.h, s.dec_h16, s.q, st);
-        gemv_dec(e.dense.at(L(l, "attn_k.weight")), s.h, s.dec_h16, s.k, st);
-        gemv_dec(e.dense.at(L(l, "attn_v.weight")), s.h, s.dec_h16, s.v, st);
+        gemv_dec(e.dense.at(L(l, "attn_q.weight")), s.h, s.dec_h16, s.q, st, hq8);
+        gemv_dec(e.dense.at(L(l, "attn_k.weight")), s.h, s.dec_h16, s.k, st, hq8);
+        gemv_dec(e.dense.at(L(l, "attn_v.weight")), s.h, s.dec_h16, s.v, st, hq8);
         kv8_restore_layer(e, s, l, s.pos, st);
         if (graph || steady || dec_attn_dp_on())
             k_attn_prep_p<<<H + HKV, kThreads, 0, st>>>(s.q, s.k, s.v, e.f32.at(L(l, "attn_q_norm.weight")),
@@ -3236,10 +3487,28 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                                            e.f32.at(L(l, "attn_k_norm.weight")), s.q, s.kc[l], s.vc[l], H, D, s.pos,
                                            g.n_swa, s.ctx, e.rope_base, e.eps, sliding);
         kv8_pack_layer(e, s, l, s.pos, 1, st);
+        std::vector<float> packed_snapshot;
+        if (packed_layer) {
+            static const bool trace = env_on("STRATA_KOLIBRI_ATTN_PACKED_TRACE");
+            if (trace) std::fprintf(stderr, "PACKED_ATTN layer=%lld sliding=%d\n", (long long) l, (int) sliding);
+            strata::kolibri::packed_attention::launch(s.q, s.kc[l], s.vc[l], s.att_scores, s.att_packed,
+                s.att, vis_cap, n_vis, sliding ? s.pos + 1 - n_vis : 0, sliding, 1.0f / sqrtf((float) D), st);
+            KC(cudaGetLastError());
+            static bool announced = false;
+            if (!announced) {
+                std::fprintf(stderr, "kolibri: packed FP16 decode attention active\n");
+                announced = true;
+            }
+            if (probe_attention) {
+                packed_snapshot.resize((size_t) H * D);
+                KC(cudaMemcpyAsync(packed_snapshot.data(), s.att, packed_snapshot.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                KC(cudaStreamSynchronize(st));
+            }
+        }
         if (graph)
             k_attn_p<<<H, 512, (size_t) 4096 * sizeof(float), st>>>(
                 s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos_d, g.n_swa, s.ctx, 1.0f / sqrtf((float) D), sliding);
-        else {
+        else if (!packed_layer || probe_attention) {
             if (ktc != nullptr) {
                 const int64_t rows_kt = s.kt_rows[(size_t) l];
                 if (steady) {   // one row: the position is on the device, so a replay appends the current one
@@ -3312,7 +3581,7 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                             1.0f / sqrtf((float) D), false, g_two_pass_max, ktc, vtc, s.att_scores, s.ctx);
                         KC(cudaGetLastError());
                         static bool announced = false;
-                        if (!announced) {
+                        if (!announced && !probe_attention) {
                             std::fprintf(stderr, "kolibri: decode PV ordered-load active\n");
                             announced = true;
                         }
@@ -3335,7 +3604,30 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
             k_attn<<<H, n_vis <= g_two_pass_max ? kThreads : 512, n_vis <= g_two_pass_max ? (size_t) n_vis * sizeof(float) : (size_t) 4096 * sizeof(float), st>>>(
                 s.q, s.kc[l], s.vc[l], s.att, H, HKV, D, s.pos, g.n_swa, s.ctx, 1.0f / sqrtf((float) D), sliding, 0, g_two_pass_max, ktc, vtc);
         }
-        if (ktc != nullptr && !steady) s.kt_ready[(size_t) l] = 1;   // the eager mirror ran
+        if (probe_attention) {
+            // The baseline must rebuild the entire mirror on an isolated probe;
+            // intermediate candidate tokens never update it.
+            const std::string path = std::string(probe_dir) + "/attn-" + std::to_string(s.pos) + "-" + std::to_string(l) + ".bin";
+            std::vector<float> q((size_t) H * D), reference(q.size());
+            std::vector<__half> k((size_t) HKV * vis_cap * D), v(k.size());
+            KC(cudaMemcpyAsync(q.data(), s.q, q.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            KC(cudaMemcpyAsync(k.data(), s.kc[l], k.size() * sizeof(__half), cudaMemcpyDeviceToHost, st));
+            KC(cudaMemcpyAsync(v.data(), s.vc[l], v.size() * sizeof(__half), cudaMemcpyDeviceToHost, st));
+            KC(cudaMemcpyAsync(reference.data(), s.att, reference.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            KC(cudaMemcpyAsync(s.att, packed_snapshot.data(), packed_snapshot.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            KC(cudaStreamSynchronize(st));
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            const int32_t header[] = {(int32_t) s.pos, (int32_t) l, vis_cap, n_vis, H, HKV, D, sliding};
+            if (!f || std::fwrite(header, sizeof(header), 1, f) != 1 ||
+                std::fwrite(q.data(), sizeof(float), q.size(), f) != q.size() ||
+                std::fwrite(k.data(), sizeof(__half), k.size(), f) != k.size() ||
+                std::fwrite(v.data(), sizeof(__half), v.size(), f) != v.size() ||
+                std::fwrite(reference.data(), sizeof(float), reference.size(), f) != reference.size() ||
+                std::fwrite(packed_snapshot.data(), sizeof(float), packed_snapshot.size(), f) != packed_snapshot.size() ||
+                std::fclose(f) != 0)
+                throw std::runtime_error("write packed attention probe: " + path);
+        }
+        if (ktc != nullptr && !steady && !probe_attention) s.kt_ready[(size_t) l] = 1;   // the eager mirror ran
         if (!steady && reuse_gate_kv_path() && (int) l == attn_dump_layer()) {
             const int64_t stride = sliding ? (int64_t) g.n_swa : (int64_t) s.ctx;
             const int64_t rows = std::min<int64_t>((int64_t) s.pos + 1, stride);
@@ -3353,11 +3645,42 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
         }
         if (s.dec_att16) k_to_f16<<<dim3((H * D + 127) / 128), 128, 0, st>>>(s.att, s.dec_att16, H * D);   // S6
         gemv_dec(e.dense.at(L(l, "attn_output.weight")), s.att, s.dec_att16, s.y, st);
-        k_rms_add<<<1, kThreads, 0, st>>>(s.y, e.f32.at(L(l, "post_attention_norm.weight")), s.x, N, e.eps);
-        k_rms<<<1, kThreads, 0, st>>>(s.x, e.f32.at(L(l, "ffn_norm.weight")), s.h, N, e.eps);
+        if (dec_fuse_pre_norm_on())
+            k_rms_add_rms<<<1, kThreads, 0, st>>>(s.y, e.f32.at(L(l, "post_attention_norm.weight")), s.x,
+                                               e.f32.at(L(l, "ffn_norm.weight")), s.h, N, e.eps);
+        else {
+            k_rms_add<<<1, kThreads, 0, st>>>(s.y, e.f32.at(L(l, "post_attention_norm.weight")), s.x, N, e.eps);
+            k_rms<<<1, kThreads, 0, st>>>(s.x, e.f32.at(L(l, "ffn_norm.weight")), s.h, N, e.eps);
+        }
+        if (s.dec_q8_h && (dec_q8_share_on() || dec_slot_reuse_q8_on())) {
+            strata::kernels::native_quantize_q8_1(s.h, s.dec_q8_h, N, 1, st != 0 ? st : g_st);
+            hq8 = s.dec_q8_h;
+            static bool share_announced = false;
+            if (!share_announced) {
+                std::fprintf(stderr, "kolibri: shared FFN Q8 activation active\n");
+                share_announced = true;
+            }
+        }
         gemv_dec(e.dense.at(L(l, "ffn_gate_inp.weight")), s.h, s.dec_h16, s.router, st);
         strata::kernels::native_router_sigmoid_logit_add(s.router, e.f32.at(L(l, "exp_probs_b.bias")), s.ids, s.wts, 1,
                                                          dec_stream_on() ? st : g_st);
+        if (probe_router) {
+            const auto ps = dec_stream_on() ? st : g_st;
+            std::vector<float> scores(g.n_expert), bias(g.n_expert);
+            std::vector<int32_t> picks(K);
+            KC(cudaMemcpyAsync(scores.data(), s.router, scores.size() * sizeof(float), cudaMemcpyDeviceToHost, ps));
+            KC(cudaMemcpyAsync(bias.data(), e.f32.at(L(l, "exp_probs_b.bias")), bias.size() * sizeof(float), cudaMemcpyDeviceToHost, ps));
+            KC(cudaMemcpyAsync(picks.data(), s.ids, picks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, ps));
+            KC(cudaStreamSynchronize(ps));
+            const std::string path = std::string(probe_dir) + "/router-" + std::to_string(s.pos) + ".tsv";
+            std::FILE* f = std::fopen(path.c_str(), l == 0 ? "w" : "a");
+            if (!f) throw std::runtime_error("write router probe: " + path);
+            std::fprintf(f, "%lld", (long long) l);
+            for (auto pick : picks) std::fprintf(f, "\t%d", pick);
+            for (size_t j = 0; j < scores.size(); ++j) std::fprintf(f, "\t%.9g", scores[j] + bias[j]);
+            std::fputc('\n', f);
+            if (std::fclose(f) != 0) throw std::runtime_error("write router probe: " + path);
+        }
         if (steady) {   // the captured segment ends with the publication the CPU is waiting for
             strata::kernels::doorbell_publish(s.h, s.ids, s.wts, N, K, hbp->hx, hbp->ids, hbp->w, hbp->seq, st);
             pre_published = true;
@@ -3367,28 +3690,76 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
         };
         // The eager sequence runs for every token when the arm is off, and for the request's FIRST token (the
         // whole-window mirror copy) when it is on.  Later tokens go through the captured pre segment below.
+        if (e.counters) KC(cudaEventRecord(s.layer_start, st));
         if (!dec_graph_on() || kt_full || !env_on_default_on("STRATA_KOLIBRI_DEC_GRAPH_PRE"))
             pre_body(false);
+        if (e.counters) KC(cudaEventRecord(s.pre_done, st));
         // The layer's half AFTER the CPU: the MoE sum and the residual.  Also a lambda, for the same reason.
         bool post_done = false;
         auto post_body = [&] {
             if (dec_graph_on())
                 strata::kernels::copy_from_mapped(s.ey, hbp->y, (int64_t) K * N, st);
-            if (e.grouped > 0 && b.native_ok) k_moe_sum<<<(N + B - 1) / B, B, 0, st>>>(s.moe, s.gout, s.wts, K, s.sy, N);
-            else if (e.slots > 0) k_moe_sum2<<<(N + B - 1) / B, B, 0, st>>>(s.moe, s.ey2, s.yc, s.wts, K, s.sy, N);
-            else k_moe_sum<<<(N + B - 1) / B, B, 0, st>>>(s.moe, s.ey, s.wts, K, s.sy, N);
-            k_rms_add<<<1, kThreads, 0, st>>>(s.moe, e.f32.at(L(l, "post_ffw_norm.weight")), s.x, N, e.eps);
+            const bool fuse_moe_rms = dec_fuse_moe_rms_on() && e.slots > 0 &&
+                                      !(e.grouped > 0 && b.native_ok);
+            if (fuse_moe_rms) {
+                k_moe_sum2_rms_add<<<1, kThreads, 0, expert_st>>>(s.moe, s.ey2, s.yc, s.wts, K, s.sy, N,
+                                                                 e.f32.at(L(l, "post_ffw_norm.weight")), s.x, e.eps);
+                s.cross_norm_ready = false;
+            } else {
+                if (e.grouped > 0 && b.native_ok) k_moe_sum<<<(N + B - 1) / B, B, 0, st>>>(s.moe, s.gout, s.wts, K, s.sy, N);
+                else if (e.slots > 0) k_moe_sum2<<<(N + B - 1) / B, B, 0, expert_st>>>(s.moe, s.ey2, s.yc, s.wts, K, s.sy, N);
+                else k_moe_sum<<<(N + B - 1) / B, B, 0, st>>>(s.moe, s.ey, s.wts, K, s.sy, N);
+                if (dec_cross_norm_on() && e.slots > 0 && !(e.grouped > 0 && b.native_ok) &&
+                    l + 1 < g.n_layers) {
+                    k_rms_add_rms<<<1, kThreads, 0, expert_st>>>(s.moe, e.f32.at(L(l, "post_ffw_norm.weight")), s.x,
+                        e.f32.at(L(l + 1, "attn_norm.weight")), s.h, N, e.eps);
+                    s.cross_norm_ready = true;
+                } else {
+                    k_rms_add<<<1, kThreads, 0, expert_st>>>(s.moe, e.f32.at(L(l, "post_ffw_norm.weight")), s.x, N, e.eps);
+                    s.cross_norm_ready = false;
+                }
+            }
         };
         const bool dph = dec_phases_on();
         std::chrono::steady_clock::time_point dpt{};
         if (dph) { KC(cudaStreamSynchronize(st)); dpt = std::chrono::steady_clock::now(); }
+        const bool slot_overlap_early = e.slots > 0 && slots_overlap_on() &&
+                                        e.cpu_threads > 0 && b.pool_ok;
+        std::vector<int> ids_early;   // original expert ids, kept before g_ids_host becomes the slot-id list
         if (!graph && !dec_handoff_on()) {   // the handoff arm reads the picks out of the published payload
             g_ids_host.resize((size_t) K);
-            if (dec_stream_on()) {   // the picks are on the decode stream; a plain cudaMemcpy would read the legacy one
+            const cudaStream_t pst = dec_stream_on() ? st : g_st;
+            if (slot_overlap_early) {
+                // One event after the pick+activation copy, not a stream-wide sync.
+                using Clock = std::chrono::steady_clock;
+                const auto pick_t0 = e.counters ? Clock::now() : Clock::time_point{};
+                KC(cudaMemcpyAsync(s.ids_pin, s.ids, K * sizeof(int), cudaMemcpyDeviceToHost, pst));
+                KC(cudaMemcpyAsync(s.h_host, s.h, N * 4, cudaMemcpyDeviceToHost, pst));
+                KC(cudaEventRecord(s.pick_ready, pst));
+                KC(cudaEventRecord(s.pick_done, pst));
+                const auto sync_t0 = e.counters ? Clock::now() : Clock::time_point{};
+                KC(cudaEventSynchronize(s.pick_done));
+                if (e.counters) {
+                    const auto done = Clock::now();
+                    ++e.cnt.dec_pick_samples;
+                    e.cnt.dec_pick_sync_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(done - sync_t0).count();
+                    e.cnt.dec_pick_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(done - pick_t0).count();
+                    // pre_done and pick_ready delimit publication only on the same stream.
+                    float ms = 0.f;
+                    if (st == pst && cudaEventElapsedTime(&ms, s.pre_done, s.pick_ready) == cudaSuccess) {
+                        ++e.cnt.dec_publish_samples;
+                        e.cnt.dec_publish_ns += (long long) (ms * 1e6);
+                    }
+                }
+                g_ids_host.assign(s.ids_pin, s.ids_pin + K);
+                ids_early = g_ids_host;
+                strata::kernels::cpu::native_quant_act(b.fmt, s.h_host, s.act);
+            } else if (dec_stream_on()) {
                 KC(cudaMemcpyAsync(g_ids_host.data(), s.ids, K * sizeof(int), cudaMemcpyDeviceToHost, st));
                 KC(cudaStreamSynchronize(st));
-            } else
-            KC(cudaMemcpy(g_ids_host.data(), s.ids, K * sizeof(int), cudaMemcpyDeviceToHost));
+            } else {
+                KC(cudaMemcpy(g_ids_host.data(), s.ids, K * sizeof(int), cudaMemcpyDeviceToHost));
+            }
         }
         const auto just_admitted = np_admit(e, l, g_ids_host, st);
         Dense gu; gu.type = b.L.gu_type; gu.shape = {g.n_embd, g.n_ff, g.n_expert}; gu.row_bytes = b.L.gu_row;
@@ -3496,40 +3867,286 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 if (st != g_st) e.transfer->wait_on(g_st);
             }
             g_ids_host = s.slot_ids;
-            gemv(gu, s.h, s.eg2, s.ids, K, 0, b.dev, b.stride);   // K21: this gate gemv ran twice per layer
-            gemv(gu, s.h, s.eu2, s.ids, K, 0, b.dev + b.L.up_off, b.stride);
-            k_swiglu<<<(K * FF + B - 1) / B, B, 0, st>>>(s.eg2, s.eu2, s.eh2, K * FF);
-            gemv(dn, s.eh2, s.ey2, s.ids, K, FF, b.dev + b.L.down_off, b.stride);
+            // Port note (tier-2 certificate): the shipped slot path (native_mmvq_selected over the host id
+            // list, pool picks by the shipped ids>=S rule) is preserved verbatim whenever no slot arm is
+            // engaged, so the default path stays byte-identical. The arms (one-queue, resident Q8_K, compact,
+            // slot graph, mixed exec) take the block below, ported from the candidate tree.
+            const bool compact_res = dec_compact_res_on();
+            const bool slots_overlap = slots_overlap_on() && e.cpu_threads > 0 && b.pool_ok;
+            std::vector<int> ids_cpu;
+            const bool slot_graph = !one_queue && env_on("STRATA_KOLIBRI_SLOTS_GRAPH") &&
+                                    (gu.type == T_Q4_K || gu.type == T_Q6_K) &&
+                                    (dn.type == T_Q4_K || dn.type == T_Q6_K);
+            const cudaStream_t slot_st = slot_graph ? slot_graph_stream() : (st != 0 ? st : g_st);
+            const bool arm_slots = one_queue || slot_q8k || compact_res || dec_mixed_exec_on() || slot_graph;
+            if (!arm_slots) {
+                gemv(gu, s.h, s.eg2, s.ids, K, 0, b.dev, b.stride);   // K21: this gate gemv ran twice per layer
+                gemv(gu, s.h, s.eu2, s.ids, K, 0, b.dev + b.L.up_off, b.stride);
+                k_swiglu<<<(K * FF + B - 1) / B, B, 0, st>>>(s.eg2, s.eu2, s.eh2, K * FF);
+                gemv(dn, s.eh2, s.ey2, s.ids, K, FF, b.dev + b.L.down_off, b.stride);
+                KC(cudaStreamSynchronize(g_st));   // the slot gemv run on g_st; k_moe_sum2 below reads ey2 on the default stream
+            } else {
+            // PolyStrata's mixed layer enqueues the resident experts and computes the rest on the CPU at the same
+            // time.  This arm gives the CPU its activation and original picks before the slot launches and then
+            // drains the pool while those launches run.  Arithmetic and the final sum order are unchanged.
+            if (slots_overlap) ids_cpu = ids_early;   // the same picks copied once above, with h_host and s.act
+            // The slot MMVQ is one selected launch per matrix, the same batched form PolyStrata uses: the slots
+            // are the weight offsets and all K picks go through the device zero slot when they are not resident.
+            std::copy(s.slot_ids.begin(), s.slot_ids.end(), s.slot_ids_stable.begin());
+            auto enqueue_slots = [&] {
+                KC(cudaMemcpyAsync(s.slot_ids_d, s.slot_ids_stable.data(), (size_t) K * sizeof(int),
+                                   cudaMemcpyHostToDevice, slot_st));
+                const bool reuse = one_queue && dec_slot_reuse_q8_on() && hq8 != nullptr;
+                const void* resident_q8 = reuse ? hq8 : nullptr;
+                if (!gemv_ids(gu, s.h, s.eg2, s.slot_ids_d, K, 0, b.dev, b.stride, slot_st, resident_q8) ||
+                    !gemv_ids(gu, s.h, s.eu2, s.slot_ids_d, K, 0, b.dev + b.L.up_off, b.stride, slot_st, resident_q8))
+                {
+                    std::fprintf(stderr, "kolibri: unsupported slot gate/up MMVQ dispatch at layer %lld\n", (long long) l);
+                    std::exit(1);   // do not consume stale expert output or unwind through an active capture
+                }
+                if (reuse) {
+                    static bool announced = false;
+                    if (!announced) {
+                        std::fprintf(stderr, "kolibri: resident gate/up Q8 reuse active\n");
+                        announced = true;
+                    }
+                }
+                k_swiglu<<<(K * FF + B - 1) / B, B, 0, slot_st>>>(s.eg2, s.eu2, s.eh2, K * FF);
+                if (!gemv_ids(dn, s.eh2, s.ey2, s.slot_ids_d, K, FF, b.dev + b.L.down_off, b.stride, slot_st))
+                {
+                    std::fprintf(stderr, "kolibri: unsupported slot down MMVQ dispatch at layer %lld\n", (long long) l);
+                    std::exit(1);
+                }
+            };
+            if (e.counters && slot_overlap_early) KC(cudaEventRecord(s.expert_start, slot_st));
+            if (slot_q8k) {
+                namespace qk = strata::kolibri::stream;
+                namespace a1 = strata::kolibri::a1;
+                const auto& f = b.fmt;
+                const int nb_gu = N / a1::kQK, nb_dn = FF / a1::kQK;
+                const int down_block = dn.type == T_Q6_K ? a1::kQ6KBlock : a1::kQ4KBlock;
+                if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma() || f.had_gu || f.had_d || K < 2 ||
+                    gu.type != T_Q4_K || (dn.type != T_Q4_K && dn.type != T_Q6_K) ||
+                    N % a1::kQK || FF % a1::kQK || f.gu_act != GGML_TYPE_Q8_K || f.d_act != GGML_TYPE_Q8_K ||
+                    b.L.gu_row != size_t(nb_gu) * a1::kQ4KBlock || b.L.up_off != size_t(FF) * b.L.gu_row ||
+                    b.L.d_row != size_t(nb_dn) * down_block || f.act_bytes != size_t(nb_gu) * a1::kQ8KBlock ||
+                    f.h_bytes != size_t(nb_dn) * a1::kQ8KBlock || f.act_bytes + (slot_q8k_batch ? K : 1) * f.h_bytes > size_t(K) * FF * sizeof(float))
+                    throw std::runtime_error("unsupported resident Q8_K expert format or CPU arithmetic");
+                // Both buffers are idle on this branch. Same-stream publication for the next layer retires this
+                // upload before the coordinator overwrites s.act. The pool only reads those bytes in the meantime.
+                auto* act = reinterpret_cast<uint8_t*>(s.eh2);
+                auto* hidden = act + f.act_bytes;
+                KC(cudaMemsetAsync(s.ey2, 0, size_t(K) * N * sizeof(float), slot_st));
+                KC(cudaMemcpyAsync(act, s.act, f.act_bytes, cudaMemcpyHostToDevice, slot_st));
+                if (slot_q8k_batch) {
+                    KC(cudaMemcpyAsync(s.slot_ids_d, s.slot_ids_stable.data(), size_t(K) * sizeof(int),
+                                       cudaMemcpyHostToDevice, slot_st));
+                    qk::es_resident_batch(b.dev, b.stride, b.L.down_off, dn.type, s.slot_ids_d, S, K, N, FF,
+                                          act, f.act_bytes, hidden, f.h_bytes, s.eg2, s.ey2, slot_st);
+                    static bool announced = false;
+                    if (!announced) {
+                        std::fprintf(stderr, "kolibri: resident Q8_K decode active\n"
+                                             "kolibri: batched resident Q8_K decode active\n");
+                        announced = true;
+                    }
+                }
+                for (int k = 0; !slot_q8k_batch && k < K; ++k) {
+                    if (s.slot_ids[k] == S) continue;
+                    const auto* blob = b.dev + size_t(s.slot_ids[k]) * b.stride;
+                    if (qk::es_q4k_gu_rows(blob, nb_gu, FF, act, f.act_bytes, 1, s.eg2, 2 * FF, slot_st))
+                        throw std::runtime_error("resident Q8_K gate/up launch refused");
+                    if (qk::es_swiglu_quant(s.eg2, FF, 1, f.h_bytes, hidden, slot_st))
+                        throw std::runtime_error("resident Q8_K hidden launch refused");
+                    if (qk::es_launch(dn.type, blob + b.L.down_off, nb_dn, N, hidden, f.h_bytes, 1,
+                                      s.ey2 + size_t(k) * N, N, slot_st))
+                        throw std::runtime_error("resident Q8_K down launch refused");
+                    static const bool check_q8k = env_on("STRATA_KOLIBRI_SLOT_Q8K_CHECK");
+                    if (check_q8k) {
+                        // Replay the same resident pick through the real CPU pool before its row is merged.
+                        pool_experts(e, b, s, ids_cpu, {k}, s.ey_h);
+                        std::vector<float> got(N);
+                        KC(cudaMemcpyAsync(got.data(), s.ey2 + size_t(k) * N, size_t(N) * sizeof(float),
+                                           cudaMemcpyDeviceToHost, slot_st));
+                        KC(cudaStreamSynchronize(slot_st));
+                        const auto* want = s.ey_h + size_t(k) * N;
+                        if (std::memcmp(want, got.data(), size_t(N) * sizeof(float)) != 0) {
+                            const auto* cpu_blob = b.table + size_t(ids_cpu[k]) * b.stride;
+                            const void* cpu_act = s.act;
+                            std::vector<float> cpu_ff(FF), gpu_gu(2 * FF);
+                            auto* ff_ptr = cpu_ff.data();
+                            strata::kernels::cpu::native_gu_rows(f, cpu_blob, &cpu_act, 1, &ff_ptr, 0, FF);
+                            KC(cudaMemcpy(gpu_gu.data(), s.eg2, gpu_gu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                            std::vector<uint8_t> cpu_hidden(f.h_bytes), gpu_hidden(f.h_bytes);
+                            strata::kernels::cpu::native_quant_h(f, cpu_ff.data(), cpu_hidden.data());
+                            KC(cudaMemcpy(gpu_hidden.data(), hidden, f.h_bytes, cudaMemcpyDeviceToHost));
+                            float* dff = nullptr;
+                            uint8_t* dq = nullptr;
+                            float* dbg = nullptr;
+                            std::vector<uint8_t> same_float(f.h_bytes);
+                            float gpu_dbg[5] = {};
+                            KC(cudaMalloc((void**) &dff, size_t(FF) * sizeof(float)));
+                            KC(cudaMalloc((void**) &dq, f.h_bytes));
+                            KC(cudaMalloc((void**) &dbg, 5 * sizeof(float)));
+                            KC(cudaMemcpy(dff, cpu_ff.data(), size_t(FF) * sizeof(float), cudaMemcpyHostToDevice));
+                            if (strata::kolibri::stream::es_q8k_quant(dff, (int) FF, dq, 0, dbg) != 0)
+                                throw std::runtime_error("Q8_K device quantizer refused");
+                            KC(cudaMemcpy(same_float.data(), dq, f.h_bytes, cudaMemcpyDeviceToHost));
+                            KC(cudaMemcpy(gpu_dbg, dbg, sizeof(gpu_dbg), cudaMemcpyDeviceToHost));
+                            cudaFree(dff); cudaFree(dq); cudaFree(dbg);
+                            std::fprintf(stderr, "  GPU max=%a mx=%a iscale=%a p=%a t=%a\n",
+                                         gpu_dbg[0], gpu_dbg[1], gpu_dbg[2], gpu_dbg[3], gpu_dbg[4]);
+                            std::vector<uint8_t> avx_hidden(f.h_bytes);
+                            strata::kernels::cpu::q8k_quant_avx2(cpu_ff.data(), avx_hidden.data(), FF);
+                            std::fprintf(stderr, "  quantizer bytes: native_quant_h %u, q8k_avx2 %u, gpu %u\n",
+                                         cpu_hidden[134], avx_hidden[134], same_float[134]);
+                            int qbad = 0;
+                            for (size_t i = 0; i < f.h_bytes; ++i) qbad += cpu_hidden[i] != same_float[i];
+                            std::fprintf(stderr, "resident Q8_K replay: same-float quantizer %d/%zu bytes differ\n",
+                                         qbad, f.h_bytes);
+                            {
+                                float m = 0.f;
+                                for (int j = 0; j < 256; ++j) m = std::fmax(m, std::fabs(cpu_ff[j]));
+                                int first = 0;
+                                while (std::fabs(cpu_ff[first]) != m) ++first;
+                                const float iscale = -127.f / cpu_ff[first];
+                                const float p = iscale * cpu_ff[130];
+                                const float t = p + 12582912.f;
+                                const int v = (__builtin_bit_cast(int, t) & 0x007fffff) - 0x00400000;
+                                std::fprintf(stderr, "  q130 x=%a max=%a first=%d iscale=%a p=%a t=%a v=%d\n",
+                                             cpu_ff[130], m, first, iscale, p, t, v);
+                            }
+                            int ff_bad = 0;
+                            for (int i = 0; i < FF; ++i) {
+                                const float gate = gpu_gu[i];
+                                const float ff = (gate / (1.f + std::exp(-gate))) * gpu_gu[FF + i];
+                                if (std::memcmp(&ff, &cpu_ff[i], sizeof(float))) ++ff_bad;
+                            }
+                            std::fprintf(stderr, "resident Q8_K replay: ff %d/%lld differ, had %d/%d\n", ff_bad, (long long) FF, f.had_gu, f.had_d);
+                            for (size_t i = 0; i < f.h_bytes; ++i) if (cpu_hidden[i] != gpu_hidden[i]) {
+                                std::fprintf(stderr, "resident Q8_K hidden differs at byte %zu: CPU %u GPU %u\n", i, cpu_hidden[i], gpu_hidden[i]);
+                                break;
+                            }
+                            int row = 0;
+                            while (std::memcmp(want + row, got.data() + row, sizeof(float)) == 0) ++row;
+                            throw std::runtime_error("resident Q8_K row mismatch: position " + std::to_string(s.pos) +
+                                " layer " + std::to_string(l) + " expert " + std::to_string(ids_cpu[k]) +
+                                " row " + std::to_string(row) + " CPU " + std::to_string(want[row]) +
+                                " GPU " + std::to_string(got[row]));
+                        }
+                    }
+                    static bool announced = false;
+                    if (!announced) {
+                        std::fprintf(stderr, "kolibri: resident Q8_K decode active\n");
+                        announced = true;
+                    }
+                }
+                KC(cudaGetLastError());
+                if (e.counters) KC(cudaEventRecord(s.slot_done, slot_st));
+            } else if (compact_res) {
+                std::vector<int> rp, rs;
+                for (int k = 0; k < K; ++k) if (s.slot_ids[(size_t) k] != S) { rp.push_back(k); rs.push_back(s.slot_ids[(size_t) k]); }
+                KC(cudaMemsetAsync(s.ey2, 0, (size_t) K * N * 4, slot_st));
+                KC(cudaMemsetAsync(s.eg2, 0, (size_t) K * FF * 4, slot_st));
+                KC(cudaMemsetAsync(s.eu2, 0, (size_t) K * FF * 4, slot_st));
+                if (!rp.empty()) {
+                    strata::kernels::native_quantize_q8_1(s.h, g_q8_slots, N, 1, slot_st);
+                    strata::kernels::MmvqSlots gs{}, us{}, ds{};
+                    for (size_t j = 0; j < rp.size(); ++j) {
+                        const uint8_t* src = b.dev + (size_t) rs[j] * b.stride;
+                        gs.w[j] = src; gs.x[j] = g_q8_slots; gs.y[j] = s.eg2 + (size_t) rp[j] * FF;
+                        us.w[j] = src + b.L.up_off; us.x[j] = g_q8_slots; us.y[j] = s.eu2 + (size_t) rp[j] * FF;
+                        ds.w[j] = src + b.L.down_off; ds.x[j] = s.eh2 + (size_t) rp[j] * FF; ds.y[j] = s.ey2 + (size_t) rp[j] * N;
+                    }
+                    const int nres = (int) rp.size();
+                    if (!strata::kernels::native_mmvq_slots(gu.type, gs, nres, N, FF, slot_st) ||
+                        !strata::kernels::native_mmvq_slots(gu.type, us, nres, N, FF, slot_st))
+                        { std::fprintf(stderr, "kolibri: compact slot gate/up dispatch failed at layer %lld\n", (long long) l); std::exit(1); }
+                    k_swiglu<<<(K * FF + B - 1) / B, B, 0, slot_st>>>(s.eg2, s.eu2, s.eh2, K * FF);
+                    strata::kernels::native_quantize_q8_1(s.eh2, s.dec_q8_ff, FF, K, slot_st);
+                    const size_t qrow = strata::kernels::native_q8_1_bytes(FF, 1);
+                    for (size_t j = 0; j < rp.size(); ++j) ds.x[j] = s.dec_q8_ff + (size_t) rp[j] * qrow;
+                    if (!strata::kernels::native_mmvq_slots(dn.type, ds, nres, FF, N, slot_st))
+                        { std::fprintf(stderr, "kolibri: compact slot down dispatch failed at layer %lld\n", (long long) l); std::exit(1); }
+                    static bool compact_announced = false;
+                    if (!compact_announced) { std::fprintf(stderr, "kolibri: compact resident batch active\n"); compact_announced = true; }
+                }
+            } else if (slot_graph) {
+                auto& graphs = slot_graphs((int64_t) e.blobs.size());
+                if (graphs[(size_t) l] == nullptr)
+                    graphs[(size_t) l] = dec_capture_graph(enqueue_slots, slot_st, "slot", l);
+                KC(cudaGraphLaunch(graphs[(size_t) l], slot_st));
+            } else {
+                enqueue_slots();
+            }
+            }
             if (e.transfer && np_option("STRATA_KOLIBRI_OVERLAP_HITS", 2)) {
                 e.transfer->wait_on(g_st);   // resident work ran while spill weights transferred
                 if (st != g_st) e.transfer->wait_on(st);
             }
-            KC(cudaStreamSynchronize(g_st));   // the slot gemv run on g_st; k_moe_sum2 below reads ey2 on the default stream
+            // The serial overflow path reuses g_q8. Wait on the actual resident stream before
+            // it can overwrite that workspace, including when the resident work is a graph.
+            if (arm_slots && !slots_overlap) KC(cudaStreamSynchronize(slot_st));
             float* yc;
             bool zero_used = false;
             if (e.cpu_threads > 0 && b.pool_ok) {   // the pool's own capability, not the GPU's (see LayerBlobs)
                 if (e.counters) ++e.cnt.br_pool;
-                g_ids_host.assign(g_ids_host.size(), 0);   // restored below from the device ids
-                KC(cudaMemcpy(g_ids_host.data(), s.ids, K * sizeof(int), cudaMemcpyDeviceToHost));
-                if (dec_stream_on()) {   // same reason as the picks: an explicit stream needs an explicit wait
-                KC(cudaMemcpyAsync(s.h_host, s.h, N * 4, cudaMemcpyDeviceToHost, st));
-                KC(cudaStreamSynchronize(st));
-            } else
-            KC(cudaMemcpy(s.h_host, s.h, N * 4, cudaMemcpyDeviceToHost));
-                if (e.counters) { e.cnt.d2h_n += 2; e.cnt.d2h_bytes += K * sizeof(int) + (long long) N * 4; }
-                strata::kernels::cpu::native_quant_act(b.fmt, s.h_host, s.act);
-                std::memset(s.ey_h, 0, (size_t) K * N * 4);
+                if (!slots_overlap) {
+                    g_ids_host.assign(g_ids_host.size(), 0);   // restored below from the device ids
+                    KC(cudaMemcpy(s.ids_pin, s.ids, K * sizeof(int), cudaMemcpyDeviceToHost));
+                    g_ids_host.assign(s.ids_pin, s.ids_pin + K);
+                    if (dec_stream_on()) {   // same reason as the picks: an explicit stream needs an explicit wait
+                    KC(cudaMemcpyAsync(s.h_host, s.h, N * 4, cudaMemcpyDeviceToHost, st));
+                    KC(cudaStreamSynchronize(st));
+                } else
+                KC(cudaMemcpy(s.h_host, s.h, N * 4, cudaMemcpyDeviceToHost));
+                    if (e.counters) { e.cnt.d2h_n += 2; e.cnt.d2h_bytes += K * sizeof(int) + (long long) N * 4; }
+                    strata::kernels::cpu::native_quant_act(b.fmt, s.h_host, s.act);
+                }
+                static const bool mixed_exec = dec_mixed_exec_on();
+                if (!one_queue && mixed_exec && s.cpu_copy_done != nullptr) KC(cudaEventSynchronize(s.cpu_copy_done));
+                // pick_done was recorded on g_st, after the previous merge on
+                // that same queue. No separate completion wait is needed.
+                float* cpu_rows = one_queue ? s.one_queue_rows.host : s.ey_h;
+                std::memset(cpu_rows, 0, (size_t) K * N * sizeof(float));
                 std::vector<int> sels;
-                for (int k = 0; k < K; ++k) if (g_ids_host[k] >= S) sels.push_back(k);   // in-slot: the GPU did it
-                pool_experts(e, b, s, g_ids_host, sels);
-                // K15/K18: the result copy is enqueued on the compute stream, not run as a blocking host copy.
-                // s.ey_h is cudaHostAlloc-pinned (:1127), so the DMA is genuinely asynchronous: the host returns
-                // here and goes on to enqueue the next layer's router/attention launches while the 61 KB moves,
-                // and k_moe_sum2 below is stream-ordered after the copy.  The blocking form serialized the host
-                // against the GPU once per layer, 50 times per token.
-                KC(cudaMemcpyAsync(s.ey_cpu, s.ey_h, (size_t) K * N * 4, cudaMemcpyHostToDevice, g_st));
-                if (e.counters) { ++e.cnt.h2d_n; e.cnt.h2d_bytes += (long long) K * N * 4; }
-                yc = s.ey_cpu;
+                // slot_ids == S is the device zero slot: this pick was not served by the GPU cache.
+                if (arm_slots) { for (int k = 0; k < K; ++k) if (s.slot_ids[(size_t) k] == S) sels.push_back(k); }
+                else { for (int k = 0; k < K; ++k) if (g_ids_host[k] >= S) sels.push_back(k); }   // as shipped
+                if ((mixed_exec || one_queue) && !shexp_done) {
+                    static bool mixed_announced = false;
+                    if (!mixed_announced) {
+                        std::fprintf(stderr, "kolibri: mixed-layer executor active\n");
+                        mixed_announced = true;
+                    }
+                    run_shexp();
+                }
+                const auto pool_t0 = (e.counters && slot_q8k) ? std::chrono::steady_clock::now()
+                                                             : std::chrono::steady_clock::time_point{};
+                pool_experts(e, b, s, slots_overlap ? ids_cpu : g_ids_host, sels, cpu_rows);
+                if (e.counters && slot_q8k && one_queue) {
+                    const auto pool_done = std::chrono::steady_clock::now();
+                    KC(cudaEventSynchronize(s.slot_done));
+                    const auto tail_done = std::chrono::steady_clock::now();
+                    ++e.cnt.dec_q8k_samples;
+                    e.cnt.dec_q8k_pool_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(pool_done - pool_t0).count();
+                    e.cnt.dec_q8k_tail_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tail_done - pool_done).count();
+                }
+                if (one_queue) {
+                    // Pool completion publishes the rows before this thread enqueues the merge.
+                    yc = s.one_queue_rows.device;
+                    static bool announced = false;
+                    if (!announced) {
+                        std::fprintf(stderr, "kolibri: one-queue mixed expert active\n");
+                        announced = true;
+                    }
+                } else {
+                    // The ordinary path publishes pinned CPU output with an async copy.
+                    KC(cudaMemcpyAsync(s.ey_cpu, s.ey_h, (size_t) K * N * 4, cudaMemcpyHostToDevice, g_st));
+                    KC(cudaEventRecord(s.cpu_copy_done, g_st));
+                    if (st != g_st) KC(cudaStreamWaitEvent(st, s.cpu_copy_done, 0));
+                    if (e.counters) { ++e.cnt.h2d_n; e.cnt.h2d_bytes += (long long) K * N * 4; }
+                    yc = s.ey_cpu;
+                }
             } else {
                 g_ids_host = s.ovf_ids;
                 if (e.counters) ++e.cnt.br_gpu;   // slots miss served from the pinned table over PCIe
@@ -3548,7 +4165,25 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
                 yc = s.ey;
                 if (zero_used) yc = s.zero_yc;   // the unconditional fallback above must not undo the skip
             }
-            KC(cudaStreamSynchronize(g_st));   // the shared-expert gemv ran on g_st; the sum below reads sy on the default stream
+            if (slot_graph) {   // wait only for the recorded expert graph, not the whole stream
+                const auto slot_t0 = std::chrono::steady_clock::now();
+                KC(cudaEventRecord(s.slot_done, slot_st));
+                if (dec_mixed_exec_on()) {
+                    KC(cudaStreamWaitEvent(st, s.slot_done, 0));
+                    if (e.counters) KC(cudaEventSynchronize(s.slot_done));
+                } else KC(cudaEventSynchronize(s.slot_done));
+                if (e.counters) {
+                    ++e.cnt.dec_slot_samples;
+                    e.cnt.dec_slot_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - slot_t0).count();
+                }
+            }
+            if (e.counters && slot_overlap_early) {
+                float ms = 0.f;
+                if (cudaEventElapsedTime(&ms, s.pick_ready, s.expert_start) == cudaSuccess)
+                    e.cnt.dec_pick_to_expert_ns += (long long) (ms * 1e6);
+            }
+            if (e.counters && slot_overlap_early) KC(cudaEventRecord(s.expert_done, slot_st));
             s.yc = yc;   // the MoE sum runs in the shared code, after the shared-expert gemv
         } else if (e.cpu_threads > 0 && b.pool_ok) {   // the pool's own capability, not the GPU's (see LayerBlobs)
             if (e.counters) ++e.cnt.br_pool;
@@ -3704,6 +4339,20 @@ void layer_step(const Engine& e, Scratch& s, int64_t l, bool graph, cudaStream_t
         }
         if (!shexp_done) run_shexp();
         if (!post_done) post_body();
+        if (e.counters) {
+            KC(cudaEventRecord(s.post_done, st));
+            KC(cudaEventSynchronize(s.post_done));
+            float pre = 0, dispatch = 0, expert = 0, post = 0;
+            if (cudaEventElapsedTime(&pre, s.layer_start, s.pre_done) == cudaSuccess &&
+                cudaEventElapsedTime(&dispatch, s.pre_done, s.expert_start) == cudaSuccess &&
+                cudaEventElapsedTime(&expert, s.expert_start, s.expert_done) == cudaSuccess &&
+                cudaEventElapsedTime(&post, s.expert_done, s.post_done) == cudaSuccess) {
+                e.cnt.dec_pre_gpu_ns += (long long) (pre * 1e6);
+                e.cnt.dec_dispatch_ns += (long long) (dispatch * 1e6);
+                e.cnt.dec_expert_gpu_ns += (long long) (expert * 1e6);
+                e.cnt.dec_post_gpu_ns += (long long) (post * 1e6);
+            }
+        }
         if (layers_host && !graph)
             k_layer_snapshot<<<(N + 255) / 256, 256, 0, st>>>(s.x, s.layer_trace_d + (size_t) l * N, N);
         if (dph) { KC(cudaStreamSynchronize(st)); const auto n = std::chrono::steady_clock::now();
@@ -3858,7 +4507,7 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
     // The uncalibrated rocBLAS -> hipBLASLt route corrupted shared gate/up outputs in this launch mix.
     // A compatible direct tuning entry is required; otherwise keep the CPU pool. No timing drains are needed.
     [[maybe_unused]] const char* mmq_block = pf_mmq_on()
-        ? strata::prefill::hipblaslt::mmq_block_reason(pf_pipe_on(), env_on("STRATA_DENSE_MMQ"),
+        ? strata::prefill::hipblaslt::mmq_block_reason(pf_pipe_on() && !pf_layer_pair_on(), env_on("STRATA_DENSE_MMQ"),
               env_on("STRATA_PF_GEMM"), env_on("STRATA_WMMA_GEMM"), e.gemm.f16_tuned(T, FS, N))
         : nullptr;
     [[maybe_unused]] const bool mmq_safe = mmq_block == nullptr;
@@ -3901,15 +4550,27 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
         std::exit(1);
     }
     const int n_ch = (T2 > 0 && pf_pipe_on()) ? 2 : 1;
-    for (int64_t step = 0; step < g.n_layers + n_ch - 1; ++step) {
+    const bool layer_pair = n_ch == 2 && pf_layer_pair_on();
+    if (layer_pair) {
+        static bool announced = false;
+        if (!announced) {
+            std::fprintf(stderr, "kolibri: MMQ layer-pair active (separate attention and products)\n");
+            announced = true;
+        }
+    }
+    std::vector<int> pair_cached(layer_pair && s.mmq_pair_cache ? (size_t) g.n_expert : 0, -1);
+    size_t pair_reuses = 0, pair_bytes = 0;
+    for (int64_t step = 0; step < g.n_layers + (layer_pair ? 0 : n_ch - 1); ++step) {
+    std::fill(pair_cached.begin(), pair_cached.end(), -1);
+    int pair_used = 0;
     // **A2b: THE OVERLAP.**  With two chunks in flight each step runs TWO passes: every PRE (pure GPU enqueue) first,
     // then every POST (the host-blocking pool drains).  While the host blocks in chunk c's pool the GPU is executing
     // chunk c+1's PRE - the only overlap the dependency DAG permits.  No pair's own arithmetic changes: for a given
     // (c, L) the order is still PRE then POST, on the same buffers (act1/act2 by parity).
-    const int n_pass = (n_ch == 2) ? 2 : 1;
+    const int n_pass = (n_ch == 2 && !layer_pair) ? 2 : 1;
     for (int pass = 0; pass < n_pass; ++pass)
     for (int ci = 0; ci < n_ch; ++ci) {
-        const int64_t l = step - ci;
+        const int64_t l = layer_pair ? step : step - ci;
         if (l < 0 || l >= g.n_layers) continue;
         ActSet& A = (ci == 0) ? s.act1 : s.act2;
         // A2b: the pool path reads its INPUT buffers through these, so each in-flight chunk owns its own (see the note
@@ -4226,13 +4887,6 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
             strata::kernels::native_router_sigmoid_logit_add(A.router_m, e.f32.at(L(l, "exp_probs_b.bias")),
                                                              A.ids_m, A.wts_m, Tc, g_st);
         }
-        if (!e.touch_hist.empty() && (e.hot_on || e.hist_on || dec_res_on())) {   // coverage probe, the K29 seed's
-            // counts, and the expert cache's own input: the prompt's routing is what the post-prompt round decides on
-            std::vector<int> hid((size_t) NKc);
-            KC(cudaMemcpy(hid.data(), A.ids_m, (size_t) NKc * sizeof(int), cudaMemcpyDeviceToHost));
-            std::vector<uint64_t>& h = e.touch_hist[(size_t) l];
-            for (int i = 0; i < NKc; ++i) ++h[(size_t) hid[i]];
-        }
         strata::kernels::native_quantize_q8_1(A.h_m, A.xq8_m, N * Tc, 1, g_st);   // Tc contiguous rows = one column (q36)
         k_to_f16<<<grid1((int64_t) Tc * N), kThreads>>>((const float*) A.h_m, A.x16, (int64_t) Tc * N);   // ffn-norm h for the shared-FFN GEMMs (the router sgemm takes fp32 h_m directly)
         // The cache branch stays pool-side: routing the native_ok layers' grouped kernel through the fp16 cache
@@ -4255,6 +4909,20 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
         auto layer_post = [&] {
         // A2a: wait for THIS chunk's publish (and everything PRE enqueued before it), not for the device.
         KC(cudaEventSynchronize(A.ev));
+        // Account for routing once using the same IDs the expert leg reads.
+        if (!e.touch_hist.empty() && (e.hot_on || e.hist_on || dec_res_on())) {
+            auto& h = e.touch_hist[(size_t) l];
+            const bool feed = pf_hot_feed_on() && e.hot_on && !e.hot_cnt.empty();
+            for (int i = 0; i < NKc; ++i) {
+                const int id = A.ids_h[i];
+                ++h[(size_t) id];
+                if (feed) {
+                    const size_t ix = e.hot_idx(l, id);
+                    ++e.hot_cnt[ix];
+                    if (!e.hot_score.empty()) e.hot_score[ix] += 1.0;
+                }
+            }
+        }
         // **0.1 PREFILL INSTRUMENT** (dynamic-expert-cache plan, step 0.1).  One stderr line per (chunk, layer) with
         // this chunk's routed picks and how many of them land on a resident expert according to `slot_of` - the SAME
         // question the decode counter answers, asked on the prefill side.  The step's premise was that this comes for
@@ -4451,6 +5119,12 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
             if (e.cpu_threads > 0) {   // pool_all reaches here for the native_ok layers too (the ids are copied above)   // the CPU pool: ggml's own expert arithmetic over the pinned blobs, the
                                        // chunk's NKc entries split over the pool's threads (bandwidth-bound,
                                        // ~10x the launch-bound mmvq loop on this box)
+                static const bool defer_cpu_prep = [] {
+                    // Port note (tier-2 certificate): env-only; the candidate tree auto-enabled it on gfx1101.
+                    return env_on("STRATA_KOLIBRI_MMQ_DEFER_CPU_PREP");
+                }();
+                const bool defer_this_layer = defer_cpu_prep && mmq_safe && !b.f16;
+                const auto prepare_cpu_inputs = [&] {
                 // A2a (second half): the pool's INPUT copy, made asynchronous for the same reason the ids publish was.
                 // The blocking form ran on the legacy default stream, which implicitly drained g_st - including the OTHER
                 // chunk's already-enqueued PRE work - so POST's drain always began with an empty device queue and the
@@ -4468,6 +5142,12 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
                 for (int t = 0; t < Tc; ++t)
                     strata::kernels::cpu::native_quant_act(b.fmt, s.h_host_cur + (size_t) t * N,
                                                            s.act_cur + (size_t) t * b.fmt.act_bytes);
+                if (e.counters) {
+                    ++e.cnt.pf_cpu_prep_calls;
+                    e.cnt.pf_cpu_prep_bytes += (long long) Tc * N * sizeof(float);
+                }
+                };
+                if (!defer_this_layer) prepare_cpu_inputs();
                 // group the chunk's entries by expert: one blob read per expert (the box's RAM bandwidth is the
                 // floor; per-entry reads re-stream 2.2 MB per row), all of an expert's rows in one call
                 std::vector<int32_t>& cnt = s.exp_cnt;
@@ -4660,7 +5340,8 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
                 // and a group-sized destination that this caller scatters.  Every guard falls back to the pool.
                 bool mmq_did = false;
 #if defined(STRATA_KOLIBRI_MMQ)
-                if (mmq_safe && !b.f16 && e.mmq_ctx != nullptr && !pool_list.empty() &&
+                if (mmq_safe && (!layer_pair || Tc == T || e.gemm.f16_tuned(Tc, FS, N)) &&
+                    !b.f16 && e.mmq_ctx != nullptr && !pool_list.empty() &&
                     strata::prefill::mmq::supported(b.L.gu_type) && strata::prefill::mmq::supported(b.L.d_type)) {
                     std::vector<int> ml;
                     int64_t rows = 0;
@@ -4669,6 +5350,13 @@ void forward_multi(Engine& e, Scratch& s, int T, int64_t p0, int T2 = 0, int64_t
                         if (m <= 0) continue;
                         ml.push_back(x);
                         rows += m;
+                    }
+                    // Diagnostic input for a prefill profile: each expert costs one stage per layer/chunk,
+                    // independently of how many tokens select it.
+                    if (env_on("STRATA_KOLIBRI_MMQ_TOUCH_TRACE")) {
+                        std::fprintf(stderr, "MMQTOUCH layer=%d", (int) l);
+                        for (int id : ml) std::fprintf(stderr, " %d", id);
+                        std::fputc('\n', stderr);
                     }
                     const size_t gu_half = (size_t) b.L.up_off;      // one matrix: gate occupies [0, up_off)
                     const size_t gu_stride = (size_t) b.L.down_off;   // gate|up contiguous
@@ -4694,6 +5382,7 @@ static const int grp_max = [] {
                             return n;
                         }();
                         bool ok = true;
+                        constexpr int kMinRows = 8;
                         const int bstride = strata::prefill::mmq::kGatherGroupMax + 1;
                         size_t ngroups = 0;
                         for (size_t j0p = 0; j0p < ml.size(); j0p += (size_t) grp_max) ++ngroups;
@@ -4711,7 +5400,6 @@ static const int grp_max = [] {
                                 }
                             }
                         }
-                        constexpr int kMinRows = 8;
                         int64_t padded = 0;
                         for (int x : ml) {
                             const int m2 = cnt[x + 1] - cnt[x];
@@ -4727,7 +5415,7 @@ static const int grp_max = [] {
                             for (int x : ml) {
                                 const int i0 = cnt[x];
                                 int m = cnt[x + 1] - i0;
-                                const int pr = m < kMinRows ? kMinRows : m;
+                                const int pr = m < 8 ? 8 : m;
                                 for (int q = 0; q < pr; ++q, ++r) {
                                     s.mmq_row_tok_h[(size_t) r] = ord[(size_t) (i0 + (q < m ? q : 0))] / K;
                                     s.mmq_row_sel_h[(size_t) r] = q < m ? (int32_t) ord[(size_t) (i0 + q)] : -1;
@@ -4755,7 +5443,7 @@ static const int grp_max = [] {
                                 for (int q = 0; q < gnp; ++q) {
                                     const int x = ml[j0p + (size_t) q];
                                     const int m = cnt[x + 1] - cnt[x];
-                                    const int pr = m < 8 ? 8 : m;
+                                    const int pr = m < kMinRows ? kMinRows : m;
                                     nrg += pr;
                                     mxg = std::max(mxg, pr);
                                 }
@@ -4771,6 +5459,66 @@ static const int grp_max = [] {
                         // product needs no expert stride at all (measured defect: experts 1..n of a 16-expert group came
                         // back NaN, ledger §P4).
                         
+                        const bool mmq_pipe = env_on("STRATA_KOLIBRI_MMQ_PIPE") && env_on("STRATA_KOLIBRI_MMQ_DMA");  // port: env-only; the shipped default is the gather staging path
+                        static const bool pf_slotsrc = env_on("STRATA_KOLIBRI_PF_SLOTSRC");   // port: env-only; prefill reads experts from the pinned table as shipped
+                        const bool slot_source = pf_slotsrc && b.dev && e.slots > 0 &&
+                            e.slot_of.size() == (size_t) (e.per_layer ? g.n_layers : 1) * g.n_expert;
+                        auto prefill_slot = [&](int id) {
+                            if (!slot_source) return -1;
+                            const int slot = e.slot_of[e.hot_idx(l, id)];
+                            return slot >= 0 && slot < e.slots ? slot : -1;
+                        };
+                        auto prefill_blob = [&](int id, int slot) -> const uint8_t* {
+                            return slot >= 0 ? b.dev + (size_t) slot * b.stride : b.table + (size_t) id * b.stride;
+                        };
+                        static const bool same_exp = std::getenv("STRATA_KOLIBRI_MMQ_SAME") != nullptr;
+                        auto stage_group = [&](size_t j0s, int which, cudaStream_t ss) {
+                            const int gns = (int) std::min<size_t>((size_t) grp_max, ml.size() - j0s);
+                            void* gs = which ? s.mmq_gu_stage2 : s.mmq_gu_stage;
+                            void* ds = which ? s.mmq_d_stage2 : s.mmq_d_stage;
+                            // The DMA writes both active ranges in full; the only overread allowance is
+                            // the zeroed tail immediately after each range. Default only on measured hardware.
+                            static const bool tail_only = [] {
+                                // Port note (tier-2 certificate): env-only; the candidate tree auto-enabled it on gfx1101.
+                                return env_on("STRATA_KOLIBRI_MMQ_TAIL_ONLY");
+                            }();
+                            if (!tail_only) {
+                                KC(cudaMemsetAsync(gs, 0, (size_t) strata::prefill::mmq::kGatherGroupMax * gu_stride + 4096, ss));
+                                KC(cudaMemsetAsync(ds, 0, (size_t) strata::prefill::mmq::kGatherGroupMax * d_sz + 4096, ss));
+                            }
+                            for (int q = 0; q < gns; ++q) {
+                                const int id = ml[j0s + (same_exp ? 0 : (size_t) q)];
+                                const int slot = prefill_slot(id);
+                                const uint8_t* src = prefill_blob(id, slot);
+                                const int cached = pair_cached.empty() ? -1 : pair_cached[id];
+                                const bool reuse = ci == 1 && slot < 0 && cached >= 0;
+                                if (reuse) {
+                                    src = s.mmq_pair_cache + (size_t) cached * b.stride;
+                                    ++pair_reuses;
+                                    pair_bytes += gu_stride + d_sz;
+                                }
+                                const auto kind = slot >= 0 || reuse ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+                                auto* gu_dst = (uint8_t*) gs + (size_t) q * gu_stride;
+                                auto* d_dst = (uint8_t*) ds + (size_t) q * d_sz;
+                                KC(cudaMemcpyAsync(gu_dst, src, gu_stride, kind, ss));
+                                KC(cudaMemcpyAsync(d_dst, src + b.L.down_off, d_sz, kind, ss));
+                                // Same copy stream as staging; the first subchunk's ready events and
+                                // layer drain complete these writes before the second can read them.
+                                if (!pair_cached.empty() && ci == 0 && slot < 0 && cached < 0 &&
+                                    pair_used < pf_pair_cache_slots()) {
+                                    uint8_t* dst = s.mmq_pair_cache + (size_t) pair_used * b.stride;
+                                    KC(cudaMemcpyAsync(dst, gu_dst, gu_stride, cudaMemcpyDeviceToDevice, ss));
+                                    KC(cudaMemcpyAsync(dst + b.L.down_off, d_dst, d_sz, cudaMemcpyDeviceToDevice, ss));
+                                    pair_cached[id] = pair_used++;
+                                }
+                            }
+                            KC(cudaMemsetAsync((uint8_t*) gs + (size_t) gns * gu_stride, 0, 4096, ss));
+                            KC(cudaMemsetAsync((uint8_t*) ds + (size_t) gns * d_sz, 0, 4096, ss));
+                        };
+                        if (mmq_pipe) {
+                            stage_group(0, 0, s.mmq_copy_st); KC(cudaEventRecord(s.mmq_ready[0], s.mmq_copy_st));
+                            if (ml.size() > (size_t) grp_max) { stage_group((size_t) grp_max, 1, s.mmq_copy_st); KC(cudaEventRecord(s.mmq_ready[1], s.mmq_copy_st)); }
+                        }
                         for (size_t j0 = 0; ok && j0 < ml.size(); j0 += (size_t) grp_max) {
                             const int gn = (int) std::min<size_t>((size_t) grp_max, ml.size() - j0);
                             const size_t gi = j0 / (size_t) grp_max;
@@ -4784,23 +5532,42 @@ static const int grp_max = [] {
                                 nr += pr;
                                 maxr = std::max(maxr, pr);
                             }
+                            const int which = mmq_pipe ? (int) (gi & 1) : 0;
+                            void* gstage = which ? s.mmq_gu_stage2 : s.mmq_gu_stage;
+                            void* dstage = which ? s.mmq_d_stage2 : s.mmq_d_stage;
+                            if (mmq_pipe) {
+                                KC(cudaStreamWaitEvent(g_st, s.mmq_ready[which], 0));
+                            } else {
                             KC(cudaMemsetAsync(s.mmq_gu_stage, 0, (size_t) strata::prefill::mmq::kGatherGroupMax * gu_stride + 4096, g_st));
                             KC(cudaMemsetAsync(s.mmq_d_stage, 0, (size_t) strata::prefill::mmq::kGatherGroupMax * d_sz + 4096, g_st));
                             strata::prefill::mmq::GatherGroup grp;
                             grp.first = 0;   // a fresh group: its experts land at gu_dst + q * gu_stride
                             grp.n = gn;
-                            // POSITIONAL TEST: every slot gets the SAME expert, so every slot's rows must produce
-                            // identical values.  Anything else is the staging or the product, not the data.
-                            static const bool same_exp = std::getenv("STRATA_KOLIBRI_MMQ_SAME") != nullptr;
-                            for (int q = 0; q < gn; ++q)
-                                grp.blob[q] = b.table + (size_t) ml[j0 + (same_exp ? 0 : (size_t) q)] * b.stride;
+                            int source_slots[strata::prefill::mmq::kGatherGroupMax];
+                            for (int q = 0; q < gn; ++q) {
+                                const int id = ml[j0 + (same_exp ? 0 : (size_t) q)];
+                                source_slots[q] = prefill_slot(id);
+                                grp.blob[q] = prefill_blob(id, source_slots[q]);
+                            }
+                            if (env_on("STRATA_KOLIBRI_MMQ_DMA")) {   // port: env-only
+                                for (int q = 0; q < gn; ++q) {
+                                    const uint8_t* src = grp.blob[q];
+                                    const auto kind = source_slots[q] >= 0 ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+                                    KC(cudaMemcpyAsync((uint8_t*) s.mmq_gu_stage + (size_t) q * gu_stride, src, gu_stride,
+                                                       kind, g_st));
+                                    KC(cudaMemcpyAsync((uint8_t*) s.mmq_d_stage + (size_t) q * d_sz, src + b.L.down_off, d_sz,
+                                                       kind, g_st));
+                                }
+                                ok = true;
+                            } else {
                             ok = strata::prefill::mmq::gather_native_group(grp, (size_t) b.L.up_off, gu_half,
                                                                           (size_t) b.L.down_off, d_sz, s.mmq_gu_stage,
                                                                           gu_stride, s.mmq_d_stage, d_sz, g_st);
+                            }
                             if (!ok) break;
-                            // the MMQ tile reads a tail past the group's last expert (prefill.cpp: MMQ_TAIL = 4096)
                             KC(cudaMemsetAsync((char*) s.mmq_gu_stage + (size_t) gn * gu_stride, 0, 4096, g_st));
                             KC(cudaMemsetAsync((char*) s.mmq_d_stage + (size_t) gn * d_sz, 0, 4096, g_st));
+                            }
                             // A.h_m, not A.x_m: the experts' input is the post-attention NORMED hidden - the pool's leg
                             // copies exactly this buffer to s.h_host_cur and quantizes it per token (:2877-2886).  Feeding
                             // the residual stream here gave values ~100x small, a router that collapsed to one expert, NaN.
@@ -4813,7 +5580,7 @@ static const int grp_max = [] {
                             gp.ids = s.mmq_ident;
                             gp.total_rows = nr;
                             gp.max_rows = maxr;
-                            gp.w = s.mmq_gu_stage;
+                            gp.w = gstage;
                             gp.w_rows = 2 * FF;
                             gp.w_cols = N;
                             gp.expert_bytes = gu_stride;
@@ -4835,7 +5602,7 @@ static const int grp_max = [] {
                             strata::prefill::mmq::Product dp = gp;
                             dp.type = b.L.d_type;
                             dp.xq = s.mmq_xqh;
-                            dp.w = s.mmq_d_stage;
+                            dp.w = dstage;
                             dp.w_rows = N;
                             dp.w_cols = FF;
                             dp.expert_bytes = d_sz;
@@ -4843,6 +5610,15 @@ static const int grp_max = [] {
                             dp.ld_dst = N;
                             KC(cudaMemsetAsync(s.mmq_dm, 0, (size_t) nr * N * 4, g_st));
                             e.mmq_ctx->run(dp, g_st);
+                            if (mmq_pipe) {
+                                KC(cudaEventRecord(s.mmq_done[which], g_st));
+                                const size_t j2 = j0 + 2 * (size_t) grp_max;
+                                if (j2 < ml.size()) {
+                                    KC(cudaStreamWaitEvent(s.mmq_copy_st, s.mmq_done[which], 0));
+                                    stage_group(j2, which, s.mmq_copy_st);
+                                    KC(cudaEventRecord(s.mmq_ready[which], s.mmq_copy_st));
+                                }
+                            }
                             // Into the DEVICE buffer the MoE combine reads (k_moe_sum_rows), not the pool's pinned host
                             // staging: the main engine never writes a product's output to host memory (prefill.cpp writes
                             // P.sum on device and copies back), and a kernel writing A.ey_h landed nowhere here - the H2D
@@ -4927,11 +5703,16 @@ static const int grp_max = [] {
                                              (int) l, (long long) rows, mx, (long long) nans, (long long) zeros,
                                              (long long) g.size());
                             }
-                            if (e.counters) { e.pf_rows += rows; ++e.pf_chunks; e.pf_experts += (int) ml.size(); }
+                            if (e.counters) {
+                                e.pf_rows += rows; ++e.pf_chunks; e.pf_experts += (int) ml.size();
+                                ++e.cnt.pf_mmq_layers;
+                            }
                         }
                     }
                 }
 #endif
+                // Successful MMQ consumes A.h_m on-device; prepare inputs before any fallback.
+                if (defer_this_layer && !mmq_did) prepare_cpu_inputs();
                 bool stream_served = false;
 #if defined(__CUDACC__)
                 if (!mmq_did && expert_stream_can_serve(b)) {
@@ -5175,9 +5956,11 @@ static const int grp_max = [] {
         KC(cudaGetLastError());
         };
         if (pass == 0) layer_pre();
-        if (pass == 1 || n_ch == 1) layer_post();
+        if (pass == 1 || n_ch == 1 || layer_pair) layer_post();
     }
     }
+    if (!pair_cached.empty())
+        std::fprintf(stderr, "kolibri: MMQ pair cache: %zu reuses, %zu host bytes avoided\n", pair_reuses, pair_bytes);
     // the tail runs once, on the LAST chunk processed (chunk 2 when the wavefront is on)
     ActSet& Alast = (n_ch == 2) ? s.act2 : s.act1;
     const int Tlast = (n_ch == 2) ? T2 : T;
@@ -5269,10 +6052,40 @@ void forward(const Engine& e, Scratch& s, int tok, float* layers_host) {
 void init_scratch(const Engine& e, Scratch& s) {
     const auto& g = e.g;
     const int N = (int) g.n_embd, FF = (int) g.n_ff, K = (int) e.top_k;
+    if (dec_q8_share_on() || dec_slot_reuse_q8_on())
+        KC(cudaMalloc((void**) &s.dec_q8_h, strata::kernels::native_q8_1_bytes((int) g.n_embd, 1)));
+    const char* one_queue_env = std::getenv("STRATA_KOLIBRI_DEC_ONE_QUEUE");
+    const bool one_queue_requested = one_queue_env && env_on("STRATA_KOLIBRI_DEC_ONE_QUEUE");
+    const bool one_queue_eligible = e.slots != 0 && e.cpu_threads > 0 && !e.no_pin && !e.grouped &&
+        !dec_handoff_on() && !dec_graph_on() &&
+        slots_overlap_on();
+    if (one_queue_requested && !one_queue_eligible)
+        throw std::runtime_error("one-queue mixed expert requires eager pinned-weight slots with CPU/slot overlap");
+    if (one_queue_requested || (!one_queue_env && one_queue_eligible && dec_one_queue_default(e, s.ctx))) {
+        s.one_queue_rows.consumer = dec_stream_on() ? dec_stream() : g_st;
+        KC(cudaHostAlloc((void**) &s.one_queue_rows.host, (size_t) K * N * sizeof(float), cudaHostAllocMapped));
+        KC(cudaHostGetDevicePointer((void**) &s.one_queue_rows.device, s.one_queue_rows.host, 0));
+    }
     s.x = dalloc(N); s.h = dalloc(N); s.y = dalloc(N); s.moe = dalloc(N); s.sy = dalloc(N);
     s.q = dalloc(g.n_head * g.head_dim); s.k = dalloc(g.n_head_kv * g.head_dim); s.v = dalloc(g.n_head_kv * g.head_dim);
     s.att = dalloc(g.n_head * g.head_dim);
-    if (attn_grouped_on()) {
+    KC(cudaHostAlloc((void**) &s.ids_pin, (size_t) K * sizeof(int), cudaHostAllocDefault));
+    bool packed = false;
+#if defined(__HIPCC__)
+    if (env_on("STRATA_KOLIBRI_ATTN_PACKED") && g.n_head == 48 && g.n_head_kv == 4 && g.head_dim == 128) {
+        int device;
+        hipDeviceProp_t prop{};
+        KC(hipGetDevice(&device));
+        KC(hipGetDeviceProperties(&prop, device));
+        const std::string arch(prop.gcnArchName);
+        packed = arch.substr(0, arch.find(':')) == "gfx1101";
+    }
+#endif
+    if (packed) {
+        const size_t visible = std::max<int64_t>(s.ctx, g.n_swa);
+        s.att_scores = dalloc((size_t) g.n_head * visible);
+        s.att_packed = dalloc(strata::kolibri::packed_attention::packed_heads * visible);
+    } else if (attn_grouped_on()) {
         s.att_scores = dalloc((size_t) g.n_head * s.ctx);
         if (env_on("STRATA_KOLIBRI_ATTN_SPLIT_VALUE")) s.att_sums = dalloc(g.n_head);
         if ((env_on("STRATA_KOLIBRI_ATTN_PACKED_ORDERED") || env_on("STRATA_KOLIBRI_ATTN_PACKED_PARTIAL")) &&
@@ -5415,11 +6228,14 @@ void init_scratch(const Engine& e, Scratch& s) {
     }
     if (e.slots != 0) {   // the GPU expert cache's rows: the in-slot side and the overflow side.  kSlotsAuto (-1)
                           // counts as "has a cache": the fit runs after this, but the buffers it will need are these.
-        KC(cudaMalloc((void**) &s.eg2, (size_t) K * FF * 4));
+        const size_t gate_rows = env_on("STRATA_KOLIBRI_SLOT_Q8K_BATCH") ? 2 * size_t(K) : size_t(K);
+        KC(cudaMalloc((void**) &s.eg2, gate_rows * FF * sizeof(float)));
         KC(cudaMalloc((void**) &s.eu2, (size_t) K * FF * 4));
         KC(cudaMalloc((void**) &s.eh2, (size_t) K * FF * 4));
         KC(cudaMalloc((void**) &s.ey2, (size_t) K * N * 4));
         KC(cudaMalloc((void**) &s.ey_cpu, (size_t) K * N * 4));
+        KC(cudaEventCreateWithFlags(&s.slot_done, cudaEventDisableTiming));
+        KC(cudaEventCreateWithFlags(&s.cpu_copy_done, cudaEventDisableTiming));
     }
     if (e.cpu_threads > 0) {   // the CPU expert path's pinned host side (one layer's working set); the quantized
                                // activations are sized from the layers' fmt (kolibri's 2560-as-Q8_K is 23,360 B)
@@ -5463,6 +6279,16 @@ void init_scratch(const Engine& e, Scratch& s) {
             // experts 1..n came back NaN (measured: first NaN at row = maxr, ledger §P4).
             KC(cudaMalloc(&s.mmq_gu_stage, 16 * gu_max + 8192));
             KC(cudaMalloc(&s.mmq_d_stage, 16 * d_max + 8192));
+            KC(cudaMalloc(&s.mmq_gu_stage2, 16 * gu_max + 8192));
+            KC(cudaMalloc(&s.mmq_d_stage2, 16 * d_max + 8192));
+            if (const int slots = pf_pair_cache_slots(); slots > 0 &&
+                env_on("STRATA_KOLIBRI_MMQ_PIPE") && env_on("STRATA_KOLIBRI_MMQ_DMA")) {   // port: env-only
+                size_t max_stride = 0;
+                for (const auto& blob : e.blobs) max_stride = std::max(max_stride, blob.stride);
+                KC(cudaMalloc((void**) &s.mmq_pair_cache, (size_t) slots * max_stride));
+            }
+            KC(cudaStreamCreateWithFlags(&s.mmq_copy_st, cudaStreamNonBlocking));
+            for (int q = 0; q < 2; ++q) { KC(cudaEventCreateWithFlags(&s.mmq_ready[q], cudaEventDisableTiming)); KC(cudaEventCreateWithFlags(&s.mmq_done[q], cudaEventDisableTiming)); }
             KC(cudaMalloc((void**) &s.mmq_row_tok, (size_t) rcap * 4));
             KC(cudaMalloc((void**) &s.mmq_row_sel, (size_t) rcap * 4));
             KC(cudaMalloc((void**) &s.mmq_ident, (size_t) rcap * 4));
@@ -5505,6 +6331,13 @@ void init_scratch(const Engine& e, Scratch& s) {
         // cudaMemcpyAsync + record + wait is bitwise the old blocking copy).
         KC(cudaHostAlloc((void**) &s.ids_h, (size_t) 8192 * K * sizeof(int), cudaHostAllocDefault));
         KC(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming));
+        KC(cudaEventCreateWithFlags(&s.pick_done, cudaEventDisableTiming));
+        KC(cudaEventCreate(&s.expert_start));
+        KC(cudaEventCreate(&s.pick_ready));
+        KC(cudaEventCreate(&s.layer_start));
+        KC(cudaEventCreate(&s.pre_done));
+        KC(cudaEventCreate(&s.expert_done));
+        KC(cudaEventCreate(&s.post_done));
         if (pf_pipe_on()) {
             KC(cudaHostAlloc((void**) &s.ids_h2, (size_t) 8192 * K * sizeof(int), cudaHostAllocDefault));
             KC(cudaEventCreateWithFlags(&s.ev2, cudaEventDisableTiming));
@@ -5569,11 +6402,15 @@ void init_scratch(const Engine& e, Scratch& s) {
             s.act2.wts_m = s.wts_m2;
         }
     }
+    if (dec_compact_res_on())
+        KC(cudaMalloc((void**) &s.dec_q8_ff, strata::kernels::native_q8_1_bytes((int) g.n_ff, 1) * (size_t) K));
     if (dense_f16_on()) {   // S6: the decode's fp16 activation buffers (one dense vector + the attention output)
         s.dec_h16 = (__half*) dalloc((size_t) g.n_embd * 2);
         s.dec_att16 = (__half*) dalloc((size_t) g.n_head * g.head_dim * 2);
     }
     KC(cudaMalloc(&s.ids, K * sizeof(int)));
+    KC(cudaMalloc(&s.slot_ids_d, (size_t) K * sizeof(int)));
+    s.slot_ids_stable.assign((size_t) K, 0);
     // **THE FULL-ATTENTION KV IS THE 32K DECODE'S LARGEST PCIe TERM.**  kc/vc are pinned HOST buffers, so every decode
     // token pulls the whole visible window across PCIe: the 11 full layers read 2 x 33024 x 4 kv heads x 128 x 2 B =
     // 744 MB/token, ~62 ms at 12 GB/s - against a measured 67 ms/token (14.9 tok/s) for the whole token.  Under UVA a
@@ -5738,6 +6575,8 @@ void print_counters(Engine& e, const char* tag) {
         std::fprintf(stderr, "CNT prefill staged: chunks=%lld staged=%.2f GB (%.0f MB/chunk)\n", e.pf_stage_chunks,
                      e.pf_stage_bytes / 1e9, e.pf_stage_bytes / 1e6 / e.pf_stage_chunks);
     }
+    std::fprintf(stderr, "CNT prefill CPU prep: calls=%lld bytes=%lld mmq=%lld\n",
+                 c.pf_cpu_prep_calls, c.pf_cpu_prep_bytes, c.pf_mmq_layers);
     if (e.cnt.pf_layers > 0) {
         const double n = (double) e.cnt.pf_layers;
         std::fprintf(stderr, "CNT prefill phases: dense=%.1f attn=%.1f experts=%.1f pool=%.1f post=%.1f shx=%.1f"
@@ -5898,11 +6737,32 @@ void print_counters(Engine& e, const char* tag) {
                      wp, dr, rp, wp + dr + rp, (wp + dr + rp) / tok, ms / tok);
     }
     std::fflush(stderr);
-    if (e.cnt.dec_layers > 0) {
-        const double n = (double) e.cnt.dec_layers;
-        std::fprintf(stderr, "CNT decode phases: pre=%.1f ms d2h=%.1f ms pool=%.1f ms post=%.1f ms (per layer)\n",
-                     e.cnt.dec_pre_ns / 1e6 / n, e.cnt.dec_d2h_ns / 1e6 / n, e.cnt.dec_pool_ns / 1e6 / n,
-                     e.cnt.dec_post_ns / 1e6 / n);
+    if (e.cnt.dec_layers > 0 || e.cnt.dec_pick_wait_ns + e.cnt.dec_slot_wait_ns > 0) {
+        std::fprintf(stderr, "CNT decode gpu stages: pre %.2f dispatch %.2f expert %.2f post %.2f ms/tok\n",
+                     e.cnt.dec_pre_gpu_ns / 1e6 / tok, e.cnt.dec_dispatch_ns / 1e6 / tok,
+                     e.cnt.dec_expert_gpu_ns / 1e6 / tok, e.cnt.dec_post_gpu_ns / 1e6 / tok);
+        std::fprintf(stderr, "CNT decode waits: pick %.2f ms/tok pick-sync %.2f ms/tok slot %.2f ms/tok pick-to-expert %.2f ms/tok (per layer pick %.3f sync %.3f slot %.3f)\n",
+                     e.cnt.dec_pick_wait_ns / 1e6 / tok, e.cnt.dec_pick_sync_ns / 1e6 / tok,
+                     e.cnt.dec_slot_wait_ns / 1e6 / tok,
+                     e.cnt.dec_pick_to_expert_ns / 1e6 / tok,
+                     e.cnt.dec_pick_wait_ns / 1e6 / (double) std::max(1LL, e.cnt.dec_pick_samples),
+                     e.cnt.dec_pick_sync_ns / 1e6 / (double) std::max(1LL, e.cnt.dec_pick_samples),
+                     e.cnt.dec_slot_wait_ns / 1e6 / (double) std::max(1LL, e.cnt.dec_slot_samples));
+        if (e.cnt.dec_publish_samples > 0)
+            std::fprintf(stderr, "CNT decode publication: %lld samples, %.3f ms/tok (same-stream GPU interval)\n",
+                         e.cnt.dec_publish_samples, e.cnt.dec_publish_ns / 1e6 / tok);
+        if (e.cnt.dec_q8k_samples > 0) {
+            const double n = (double) e.cnt.dec_q8k_samples;
+            std::fprintf(stderr, "CNT decode q8k merge: pool %.2f ms/tok post-pool-gpu %.2f ms/tok (%lld samples)\n",
+                         e.cnt.dec_q8k_pool_ns / 1e6 / n, e.cnt.dec_q8k_tail_ns / 1e6 / n,
+                         e.cnt.dec_q8k_samples);
+        }
+        if (e.cnt.dec_layers > 0) {
+            const double n = (double) e.cnt.dec_layers;
+            std::fprintf(stderr, "CNT decode phases: pre=%.1f ms d2h=%.1f ms pool=%.1f ms post=%.1f ms (per layer)\n",
+                         e.cnt.dec_pre_ns / 1e6 / n, e.cnt.dec_d2h_ns / 1e6 / n, e.cnt.dec_pool_ns / 1e6 / n,
+                         e.cnt.dec_post_ns / 1e6 / n);
+        }
     }
     if (e.cnt.br_pool + e.cnt.br_gpu + e.cnt.br_slots + e.cnt.br_grouped > 0)
         std::fprintf(stderr, "CNT decode residency: %lld of %lld picks served from the fp16 cache (%.1f%%)\n",
@@ -6800,9 +7660,15 @@ int serve(Engine& e, Scratch& s) {
                 if (stop.load(std::memory_order_acquire)) break;
                 const int T = (int) std::min<int64_t>(pf_chunk_at(s.pos), pf_end - i);
                 KC(cudaMemcpy(s.toks_d, ids.data() + i, (size_t) T * 4, cudaMemcpyHostToDevice));
-                forward_multi(e, s, T, s.pos);
-                s.pos += T;
-                i += T;
+                int T2 = 0;
+                if (pf_layer_pair_on() && i + T < pf_end) {
+                    T2 = (int) std::min<int64_t>(pf_chunk_at(s.pos + T), pf_end - (i + T));
+                    if (T2 > 0) KC(cudaMemcpy(s.act2.toks_d, ids.data() + i + T, (size_t) T2 * 4,
+                                             cudaMemcpyHostToDevice));
+                }
+                forward_multi(e, s, T, s.pos, T2, s.pos + T);
+                s.pos += T + T2;
+                i += T + T2;
                 // Only full canonical chunks are cold-equivalent prefix states.
                 // Never checkpoint a partial final tile or any decode-written row.
                 if (reuse_on && s.prefix_cache.budget() > 0 && T == pf_chunk_at(0) &&
@@ -7283,7 +8149,7 @@ int strata::kolibri::run(int argc, char** argv) {
     if (!dump_layers.empty()) dec_why = "--dump-layers is a diagnostic path that cannot be captured";
     else if (cpu_threads <= 0) dec_why = "--cpu-threads must select the CPU pool";
     else if (grouped != 0) dec_why = "--grouped serves picks on the GPU";
-    else if (slots != 0) dec_why = "--expert-slots must be zero";
+    else if (slots != 0 && !env_on("STRATA_KOLIBRI_DEC_ONE_QUEUE")) dec_why = "--expert-slots must be zero";
     else if (expert_f16_n() > 0 || dec_res_on()) dec_why = "the fp16 expert cache must be off";
     if (!dec_arms_resolve(dec_why)) return 2;   // an explicit request that cannot be honoured
     if (dec_token_graph_on() && dec_arm_request("STRATA_KOLIBRI_DEC_TOKEN_GRAPH") == 2)
@@ -7321,6 +8187,8 @@ int strata::kolibri::run(int argc, char** argv) {
         KC(cudaMemcpyToSymbol(g_attn_pv4, &v4, sizeof(bool)));
     }
     KC(cudaMalloc(&g_q8, strata::kernels::native_q8_1_bytes((int) kActBuf, 1)));
+    if (env_on("STRATA_KOLIBRI_DEC_MIXED_EXEC") || env_on("STRATA_KOLIBRI_DEC_COMPACT_RES"))
+        KC(cudaMalloc(&g_q8_slots, strata::kernels::native_q8_1_bytes((int) kActBuf, 1)));
     e.counters = counters != 0;   // before load(): the VRAM report is printed there
     e.hist_on = env_on("STRATA_KOLIBRI_EXPERT_HIST");   // coverage probe; before load() so the table is sized
     e.no_pin = no_pin != 0;   // before load(): the pinned table is allocated (or not) there
@@ -7605,6 +8473,23 @@ int strata::kolibri::run(int argc, char** argv) {
         return 0;
     }
     if (load_only) return 0;
+    const bool slots_use_stream = e.slots != 0 && !e.no_pin && !e.grouped && cpu_threads > 0 &&
+        dump_layers.empty() && e.graphs == 0 && !dec_res_on() && expert_f16_n() == 0 &&
+        !dec_mixed_exec_on() && !dec_compact_res_on() &&
+        slots_overlap_on() &&
+        std::all_of(e.blobs.begin(), e.blobs.end(), [](const LayerBlobs& b) { return b.pool_ok; });
+    if (e.slots != 0 && dec_stream_on() && !slots_use_stream) {
+        if (dec_arm_request("STRATA_KOLIBRI_DEC_STREAM") == 2) {
+            std::fprintf(stderr, "kolibri: DEC_STREAM requires eager pinned slots and CPU-pool support in every layer\n");
+            return 2;
+        }
+        g_dec_arms.stream = false;
+    }
+    // Do not extrapolate the reserve check to smaller allocations: auto-fit
+    // can spend their extra room on another slot. 4096 left 698 MiB on HIP.
+    if (slots_use_stream && ctx == 12288 && dec_arm_request("STRATA_KOLIBRI_DEC_STREAM") == 1 &&
+        !std::getenv("STRATA_KOLIBRI_DEC_ONE_QUEUE") && dec_one_queue_default(e, ctx))
+        g_dec_arms.stream = true;
     // The arms are a scheduling change, so they are only allowed where the arithmetic is the plain pool's: the pool
     // feeds the routed experts, nothing else serves a pick, and no slot or fp16 cache moves bytes.  The flags were
     // checked before loading; this is the one verdict that needs the loaded layer table.
@@ -7708,6 +8593,8 @@ int strata::kolibri::run(int argc, char** argv) {
             return 2;
         }
     }
+    const bool decode_bench = env_on("STRATA_KOLIBRI_DECODE_BENCH");
+    const auto bench_prefill_start = decode_bench ? Clock::now() : Clock::time_point{};
     int tok = ids[0];
     // Chunked prefill: the whole prompt minus its last token.  A layer dump used to force the per-token path here
     // (`fl == nullptr`), which had two costs: the instrument became unusable at 100K (per-token prefill > 65 min) AND
@@ -7809,8 +8696,16 @@ int strata::kolibri::run(int argc, char** argv) {
     const int n_steps = (int) forced.empty() ? n_gen : (int) forced.size() + 1;
     std::vector<int> gen;
     if (e.no_pin) np_phase("prefill", ids.size() - 1);
+    const double bench_prefill_ms = decode_bench ? ms_since(bench_prefill_start) : 0.0;
+    Clock::time_point bench_steady_start{};
+    std::vector<int> bench_inputs;
+    if (decode_bench) bench_inputs.reserve(n_steps);
     std::printf("gen:");
     for (int i = 0; i < n_steps; ++i) {
+        if (decode_bench) {
+            if (i == 8) bench_steady_start = Clock::now();
+            bench_inputs.push_back(tok);
+        }
         const double dyn_t0 = dyn_probe_on() ? dyn_now_ms() : 0.0;
         forward(e, s, tok, fl ? layers.data() : nullptr);
         if (fl)
@@ -7829,11 +8724,19 @@ int strata::kolibri::run(int argc, char** argv) {
         if (dyn_probe_on()) dyn_probe_step(e, "token", dyn_now_ms() - dyn_t0);
         slots_tick(e, "token", (long long) s.pos);   // a round every --expert-slots-reselect-every positions
     }
+    if (decode_bench) {
+        const double steady_ms = n_steps > 8 ? ms_since(bench_steady_start) : 0.0;
+        std::printf("\nDECODE_BENCH prefill_ms=%.3f steady_ms=%.3f steady_steps=%d", bench_prefill_ms,
+                    steady_ms, std::max(0, n_steps - 8));
+        std::fprintf(stderr, "DECODE_INPUTS");
+        for (int input : bench_inputs) std::fprintf(stderr, " %d", input);
+        std::fprintf(stderr, "\n");
+    }
     if (e.no_pin) np_phase("decode", (size_t) n_steps);
     dyn_probe_finish(e);
     std::printf("\n");
     print_counters(e, "run");
-    if (e.no_pin) hot_profile_save(e);   // direct CLI runs should persist the learned set too
+    if (e.no_pin || env_on("STRATA_KOLIBRI_SAVE_PROFILE")) hot_profile_save(e);   // direct CLI runs persist the learned set
     if (fl) std::fclose(fl);
     if (fg) std::fclose(fg);
     if (ff) std::fclose(ff);

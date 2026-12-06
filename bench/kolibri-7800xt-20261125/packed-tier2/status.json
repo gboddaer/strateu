@@ -1,0 +1,47 @@
+{
+  "T0": {
+    "status": "DONE",
+    "detail": "branch/GPU/disk/model verified 2026-12-03"
+  },
+  "T1": {
+    "status": "DONE",
+    "detail": "port v3 SHA 68ed2e395b190637d99adfdc1d20dadb933a8f1de08263bb1a4874feb913a18e; v1 ae4d320c failed T2"
+  },
+  "T2": {
+    "status": "DONE",
+    "detail": "cmp 0, dump f839d6ed86ebea46c987be935e16724a0c188f9b9b064b8129e14b3237f639d2 both sides; reproduces preserved Dec-2 record"
+  },
+  "T3a": {
+    "status": "DONE",
+    "detail": "commit da065e7e; smoke rc=0 all four arm markers"
+  },
+  "T3": {
+    "status": "FAIL",
+    "detail": "gate 1: top1 74.58% (>=98% required), mean KL 0.4648, p95 1.874, p99 6.746, high-conf flips 253/2371; gate1/compare-a-d.json"
+  },
+  "T4": {
+    "status": "NOT-RUN",
+    "detail": "gate 1 failed (early-exit rule)"
+  },
+  "T5": {
+    "status": "NOT-RUN",
+    "detail": "gate 1 failed"
+  },
+  "T6": {
+    "status": "NOT-RUN",
+    "detail": "gate 1 failed; prior +0.349% context only"
+  },
+  "T7": {
+    "status": "NOT-RUN",
+    "detail": "gate 1 failed"
+  },
+  "T8": {
+    "status": "NOT-RUN",
+    "detail": "sequence ended at gate 1"
+  },
+  "T9": {
+    "status": "DONE",
+    "detail": "certificate.json: NOT CERTIFIED; arm unpromoted; no default changed"
+  },
+  "_at": "2026-12-03T15:49:23Z"
+}

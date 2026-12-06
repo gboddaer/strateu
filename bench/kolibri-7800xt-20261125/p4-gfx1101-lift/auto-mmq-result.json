@@ -1,0 +1,20 @@
+{
+ "tag": "auto-mmq",
+ "exit": 0,
+ "seconds": 608.5,
+ "bytes": 4194304000,
+ "binary_sha256": "b1a402ad1fef3848f15c0e6b5bb5a552598888ff7a3cde8ccf17703b3ba8f6b8",
+ "environment": {
+  "HIP_VISIBLE_DEVICES": "0",
+  "ROCR_VISIBLE_DEVICES": "0",
+  "STRATA_GEMM_DETERMINISTIC": "1",
+  "STRATA_KOLIBRI_ATTN_MB": "512",
+  "STRATA_KOLIBRI_PF_CHUNK": "512",
+  "STRATA_KOLIBRI_EXPERT_F16": "0",
+  "STRATA_KOLIBRI_RES_TOP": "56",
+  "STRATA_KOLIBRI_DECODE_BENCH": "1",
+  "STRATA_KOLIBRI_ATTN_PV_LOAD4": "0",
+  "STRATA_KOLIBRI_ATTN_PV_LOAD8": "1"
+ },
+ "sha256": "ac00b5910adfc37eaaeace1129adce9f4ec6f7bc67d1e95606e98192bd43f97d"
+}

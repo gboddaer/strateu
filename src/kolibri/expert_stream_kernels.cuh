@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace strata::kolibri::stream {
 
@@ -102,6 +103,17 @@ using a1::kQ6KBlock;
 using a1::kQ8KBlock;
 using a1::kQK;
 using a1::tree8;
+
+// Each active row has eight participating lanes. HIP's CUDA shim traps on
+// partial masks; a native width-8 shuffle keeps rows isolated.
+__device__ __forceinline__ float row_shuffle(unsigned mask, float value, int lane) {
+#if defined(__HIPCC__)
+    (void) mask;
+    return __shfl(value, lane, a1::kLanesPerRow);
+#else
+    return __shfl_sync(mask, value, lane, a1::kLanesPerRow);
+#endif
+}
 
 /// Four bytes at an arbitrary alignment (the block layouts put them at 4k inside 32- and 64-byte fields).
 __device__ __forceinline__ int ld4(const void* p) {
@@ -203,11 +215,13 @@ __device__ __forceinline__ void q8k_block_glibc(const float* __restrict__ x, uin
             break;
         }
     const float mx = x[first];
-    const float iscale = __fdiv_rn(-127.f, mx);
+    const float iscale = (float) (-127.0 / (double) mx);
     for (int j = 0; j < kQK; ++j) {
         const float p = __fmul_rn(iscale, x[j]);
-        const float t = __fadd_rn(p, 12582912.f);
-        int v = (__float_as_int(t) & 0x007fffff) - 0x00400000;
+        // The CPU quantizer's magic-number add rounds ties to even. Under
+        // HIP --use_fast_math the same add rounds a .5 tie DOWN, so reproduce
+        // the reference with an explicit nearest-even conversion instead.
+        int v = (int) rintf(p);
         v = v < 127 ? v : 127;
         qs[j] = (int8_t) (v & 0xff);
     }
@@ -219,6 +233,23 @@ __device__ __forceinline__ void q8k_block_glibc(const float* __restrict__ x, uin
     *d = __fdiv_rn(1.f, iscale);
 }
 
+/// Diagnostic entry: one block per 256 values, for comparing the device bytes with the host's already-quantized
+/// image on the SAME floats. The production hidden path is es_swiglu_quant above.
+static __global__ void q8k_quant_kernel(const float* __restrict__ x, uint8_t* __restrict__ out, float* __restrict__ dbg) {
+    if (threadIdx.x != 0) return;
+    const float* xb = x + (size_t) blockIdx.x * kQK;
+    q8k_block_glibc(xb, out + (size_t) blockIdx.x * kQ8KBlock);
+    if (blockIdx.x == 0 && dbg != nullptr) {
+        float m = 0.f;
+        for (int j = 0; j < kQK; ++j) m = fmaxf(m, fabsf(xb[j]));
+        int first = 0;
+        while (fabsf(xb[first]) != m) ++first;
+        const float iscale = (float) (-127.0 / (double) xb[first]);
+        dbg[0] = m; dbg[1] = xb[first]; dbg[2] = iscale; dbg[3] = __fmul_rn(iscale, xb[130]);
+        dbg[4] = __fadd_rn(dbg[3], 12582912.f);
+    }
+}
+
 /// Q4_K x Q8_K, four tokens per row.  Thread = one of the row's eight integer lanes; the four token groups of a
 /// warp are the same eight lanes, so every token keeps the CPU's own accumulation sequence in its own registers.
 ///
@@ -228,7 +259,15 @@ __device__ __forceinline__ void q8k_block_glibc(const float* __restrict__ x, uin
 /// instantiations use the same registers and occupancy and the A/B measures the staging and nothing else.
 template <int ROWS, bool SMEM>
 __global__ void q4k_tile(const uint8_t* __restrict__ w, const uint8_t* __restrict__ acts, int act_stride, int nb,
-                         int rows, int nt, float* __restrict__ out, int out_stride) {
+                         int rows, int nt, float* __restrict__ out, int out_stride,
+                         const int* slots = nullptr, int miss = 0, size_t stride = 0) {
+    if (slots) {
+        const int pick = blockIdx.z, slot = slots[pick];
+        if (slot == miss) return;
+        w += size_t(slot) * stride;
+        acts += size_t(pick) * act_stride;
+        out += size_t(pick) * out_stride;
+    }
     __shared__ uint8_t sact[SMEM ? kTileTokens * kQ8KBlock : 1];
     const int warp = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
@@ -319,9 +358,9 @@ __global__ void q4k_tile(const uint8_t* __restrict__ w, const uint8_t* __restric
         if (!yb[t] || !active) continue;
         float a[8], m[4];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a[j] = __shfl_sync(gmask, acc[t], j, a1::kLanesPerRow);
+        for (int j = 0; j < 8; ++j) a[j] = row_shuffle(gmask, acc[t], j);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) m[j] = __shfl_sync(gmask, am[t], j, a1::kLanesPerRow);
+        for (int j = 0; j < 4; ++j) m[j] = row_shuffle(gmask, am[t], j);
         if (k == 0) out[(size_t) (t0 + t) * out_stride + row] = __fadd_rn(tree8(a), (m[0] + m[2]) + (m[1] + m[3]));
     }
 }
@@ -329,7 +368,15 @@ __global__ void q4k_tile(const uint8_t* __restrict__ w, const uint8_t* __restric
 /// Q6_K x Q8_K, four tokens per row: A1's per-lane order, per block, per token.  SMEM as in q4k_tile.
 template <int ROWS, bool SMEM>
 __global__ void q6k_tile(const uint8_t* __restrict__ w, const uint8_t* __restrict__ acts, int act_stride, int nb,
-                         int rows, int nt, float* __restrict__ out, int out_stride) {
+                         int rows, int nt, float* __restrict__ out, int out_stride,
+                         const int* slots = nullptr, int miss = 0, size_t stride = 0) {
+    if (slots) {
+        const int pick = blockIdx.z, slot = slots[pick];
+        if (slot == miss) return;
+        w += size_t(slot) * stride;
+        acts += size_t(pick) * act_stride;
+        out += size_t(pick) * out_stride;
+    }
     __shared__ uint8_t sact[SMEM ? kTileTokens * kQ8KBlock : 1];
     const int warp = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
@@ -414,7 +461,7 @@ __global__ void q6k_tile(const uint8_t* __restrict__ w, const uint8_t* __restric
         if (!yb[t] || !active) continue;
         float a[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a[j] = __shfl_sync(gmask, acc[t], j, a1::kLanesPerRow);
+        for (int j = 0; j < 8; ++j) a[j] = row_shuffle(gmask, acc[t], j);
         if (k == 0) out[(size_t) (t0 + t) * out_stride + row] = tree8(a);
     }
 }
@@ -425,7 +472,14 @@ __global__ void q6k_tile(const uint8_t* __restrict__ w, const uint8_t* __restric
 /// accumulation sequence, FMA and tree, so the outputs are bit-identical to q4k_tile's for the same rows.
 template <int ROWS, bool SMEM>
 __global__ void q4k_gu_tile(const uint8_t* __restrict__ w, const uint8_t* __restrict__ acts, int act_stride, int nb,
-                            int rows, int nt, float* __restrict__ out, int out_stride) {
+                            int rows, int nt, float* __restrict__ out, int out_stride,
+                            const int* slots = nullptr, int miss = 0, size_t stride = 0) {
+    if (slots) {
+        const int pick = blockIdx.z, slot = slots[pick];
+        if (slot == miss) return;
+        w += size_t(slot) * stride;
+        out += size_t(pick) * out_stride;
+    }
     __shared__ uint8_t sact[SMEM ? kTileTokens * kQ8KBlock : 1];
     const int warp = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
@@ -534,13 +588,13 @@ __global__ void q4k_gu_tile(const uint8_t* __restrict__ w, const uint8_t* __rest
         float ag[8], mg[4], au[8], mu[4];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            ag[j] = __shfl_sync(gmask, accg[t], j, a1::kLanesPerRow);
-            au[j] = __shfl_sync(gmask, accu[t], j, a1::kLanesPerRow);
+            ag[j] = row_shuffle(gmask, accg[t], j);
+            au[j] = row_shuffle(gmask, accu[t], j);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            mg[j] = __shfl_sync(gmask, amg[t], j, a1::kLanesPerRow);
-            mu[j] = __shfl_sync(gmask, amu[t], j, a1::kLanesPerRow);
+            mg[j] = row_shuffle(gmask, amg[t], j);
+            mu[j] = row_shuffle(gmask, amu[t], j);
         }
         if (k == 0) {
             const size_t o = (size_t) (t0 + t) * out_stride;
@@ -647,7 +701,7 @@ __global__ void q6k_plane_tile(const uint8_t* __restrict__ w, const uint8_t* __r
         if (!yb[t] || !active) continue;
         float a[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a[j] = __shfl_sync(gmask, acc[t], j, a1::kLanesPerRow);
+        for (int j = 0; j < 8; ++j) a[j] = row_shuffle(gmask, acc[t], j);
         if (k == 0) out[(size_t) (t0 + t) * out_stride + row] = tree8(a);
     }
 }
@@ -656,7 +710,8 @@ __global__ void q6k_plane_tile(const uint8_t* __restrict__ w, const uint8_t* __r
 /// Every value goes through swiglu_glibc and q8k_block_glibc, i.e. the same float operations in the same order as the
 /// host bridge, so the bytes it writes are the bytes the pool would have quantized.
 static __global__ void swiglu_quant_kernel(const float* __restrict__ gu, int n_ff, int rows,
-                                           uint8_t* __restrict__ hidden) {   // static: this header is in several TUs
+                                           uint8_t* __restrict__ hidden, const int* slots = nullptr, int miss = 0) {
+    if (slots && slots[blockIdx.y] == miss) return;
     __shared__ float v[kQK];
     __shared__ int8_t q[kQK];
     __shared__ float s_warp[8];
@@ -694,8 +749,7 @@ static __global__ void swiglu_quant_kernel(const float* __restrict__ gu, int n_f
         if (j == 0) s_iscale = __fdiv_rn(-127.f, v[s_first]);
         __syncthreads();
         const float p = __fmul_rn(s_iscale, v[j]);
-        const float t = __fadd_rn(p, 12582912.f);
-        int iv = (__float_as_int(t) & 0x007fffff) - 0x00400000;
+        int iv = (int) rintf(p);   // ties to even, as the CPU's magic-number add does
         iv = iv < 127 ? iv : 127;
         const int8_t c = (int8_t) (iv & 0xff);
         q[j] = c;
@@ -874,6 +928,40 @@ inline int es_swiglu_quant(const float* gu, int n_ff, int rows, int h_bytes, uin
     if (h_bytes < (n_ff / detail::kQK) * detail::kQ8KBlock) return 1;
     const dim3 grid((unsigned) (n_ff / detail::kQK), (unsigned) rows);
     detail::swiglu_quant_kernel<<<grid, (unsigned) detail::kQK, 0, st>>>(gu, n_ff, rows, hidden);
+    return 0;
+}
+
+// The z dimension selects a resident pick; the original per-row arithmetic is unchanged.
+inline void es_resident_batch(const uint8_t* weights, size_t stride, size_t down_off, int down_type,
+                              const int* slots, int miss, int picks, int n, int ff,
+                              const uint8_t* act, int act_bytes, uint8_t* hidden, int hidden_bytes,
+                              float* gu, float* out, cudaStream_t st) {
+    const dim3 hg(ff / detail::kQK, picks);
+    auto run = [&](auto rows_tag) {
+        constexpr int R = decltype(rows_tag)::value;
+        const dim3 gg((ff + R - 1) / R, 1, picks);
+        const dim3 dg((n + R - 1) / R, 1, picks);
+        constexpr int threads = (R / 4) * 32;
+        detail::q4k_gu_tile<R, false><<<gg, threads, 0, st>>>(
+            weights, act, act_bytes, n / detail::kQK, ff, 1, gu, 2 * ff, slots, miss, stride);
+        detail::swiglu_quant_kernel<<<hg, detail::kQK, 0, st>>>(gu, ff, picks, hidden, slots, miss);
+        if (down_type == 14)
+            detail::q6k_tile<R, false><<<dg, threads, 0, st>>>(weights + down_off, hidden, hidden_bytes,
+                ff / detail::kQK, n, 1, out, n, slots, miss, stride);
+        else
+            detail::q4k_tile<R, false><<<dg, threads, 0, st>>>(weights + down_off, hidden, hidden_bytes,
+                ff / detail::kQK, n, 1, out, n, slots, miss, stride);
+    };
+    switch (es_row_tile()) {
+    case 8: run(std::integral_constant<int, 8>{}); break;
+    case 32: run(std::integral_constant<int, 32>{}); break;
+    default: run(std::integral_constant<int, kTileRows>{}); break;
+    }
+}
+
+inline int es_q8k_quant(const float* x, int n, uint8_t* out, cudaStream_t st, float* dbg = nullptr) {
+    if (x == nullptr || out == nullptr || n < detail::kQK || n % detail::kQK != 0) return 1;
+    detail::q8k_quant_kernel<<<(unsigned) (n / detail::kQK), 1, 0, st>>>(x, out, dbg);
     return 0;
 }
 
