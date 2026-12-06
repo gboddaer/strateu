@@ -8526,6 +8526,37 @@ def kolibri_expert_placement(fam: dict, model: str, ram: float, on_hip: bool,
     return (["--expert-no-pin"] + slot_args, {"STRATA_KOLIBRI_NOPIN_PROFILE": "demand"}, note)
 
 
+def kolibri_decode_fast(a, placement) -> tuple[dict[str, str], list[list[str]]]:
+    """The slot-decode accelerations setup writes for Kolibri 1 on an AMD card, when the person did not ask for the plain path.
+
+    Measured on the RX 7800 XT (gfx1101) at 8K context, same engine, same seed profile, 256 forced ids: 36.5 tok/s with these
+    two arms against 14.6 without them, and the engine's own decode bench agreed (27.4 ms/token against 68.5).  The rest of the
+    set is the configuration they were qualified in: the 48 MiB attention workspace (512 MiB hangs with the arms on this card),
+    512-token prefill chunks, the top-56 residency map, and deterministic GEMMs.
+
+    The two arms do not change the arithmetic: 8,192 forced rows of full logits are byte-identical to the plain path's
+    (docs/KOLIBRI_SPEED.md), which is the policy's unchanged-arithmetic test. The residency arguments around them are the
+    campaign's, and the choice is recorded in the run config as "kolibri_speed"; --kolibri-speed default writes none of it.
+    The prefill is left on the CPU pool, which is the faster path on every card measured so far (docs/KOLIBRI_SPEED.md).
+
+    Returns (environment entries, extra engine arguments); ({}, []) means the plain path (no pinned table to fill, or asked).
+    """
+    if getattr(a, "kolibri_speed", "fast") != "fast":
+        return {}, []
+    if not placement or not placement[0] or "--expert-no-pin" in placement[0] or "--expert-slots" not in placement[0]:
+        return {}, []                                  # the mmap leg has no pinned table for the residency map to fill
+    env = {"STRATA_GEMM_DETERMINISTIC": "1",           # the qualification's setting: the same answer on every run
+           "STRATA_KOLIBRI_EXPERT_F16": "0",
+           "STRATA_KOLIBRI_ATTN_MB": "48",
+           "STRATA_KOLIBRI_PF_CHUNK": "512",
+           "STRATA_KOLIBRI_RES_TOP": "56",
+           "STRATA_KOLIBRI_ATTN_PV_LOAD8": "1",
+           "STRATA_KOLIBRI_DEC_SLOT_REUSE_Q8": "1",     # the slot decode's Q8 reuse: 14.6 -> 36.5 tok/s measured
+           "STRATA_KOLIBRI_DEC_ONE_QUEUE": "1"}          # router, experts and shared expert on one queue
+    args = [["--expert-slots-swaps", "96"], ["--expert-slots-swaps-final", "2048"], ["--expert-slots-reselect-every", "1024"]]
+    return env, args
+
+
 def own_path_vision(a, fam: dict, gpu: dict, hip: bool) -> str:
     """The image encoder for an own-path family (Qwen3.6-35B-A3B): "gpu", "cpu" or "none".  Pictures are on by default (owner rule
     2026-10-18) and the reader follows strata_control/vision_reader.py's one rule on every make of card: the CPU encoder under 24 GB of
@@ -8849,6 +8880,18 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             table = hipblaslt_table(gpu["arch"], lib_dirs, extra_dirs=[eng / "tuning"])
             if table:
                 cfg["env"] = {"STRATA_HIPBLASLT_TUNING": str(table)}
+            fast_env, fast_args = kolibri_decode_fast(a, placement)
+            if fast_env:
+                cfg.setdefault("env", {}).update(fast_env)
+                for extra in fast_args:
+                    if extra[0] not in args:
+                        args += extra
+                cfg["kolibri_speed"] = "fast"
+                ok("Kolibri decode: the slot accelerations are on (measured 36.5 tok/s against 14.6 at 8K on the RX 7800 XT; "
+                   "full logits byte-identical over 8,192 rows - docs/KOLIBRI_SPEED.md). --kolibri-speed default turns them off")
+            else:
+                cfg["kolibri_speed"] = "default"
+                ok("Kolibri decode: the plain decode path (the slower, unchanged-numbers setting this project's default tier keeps)")
     if gpu.get("count", 1) > 1 or a.gpu is not None:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
@@ -10219,18 +10262,61 @@ def mac_dsv41_setup(a) -> int:
     return install_dsv41(a, a.family, gpu, False, False, 0, False, a.port or 8080, ram, None, [gpu])
 
 
+def own_interpreter() -> None:
+    """Run setup from Strata's own .venv when the person's Python is the system one (#PEP 668).
+
+    Debian/Ubuntu (and Fedora, Homebrew, Arch) mark the system interpreter as externally managed, so
+    `python3 -m pip install` refuses to run with "error: externally-managed-environment".  Setup used to
+    install into sys.prefix, so on a stock system it stopped at the first package with that pip error.
+
+    Here the interpreter is replaced once, before any install, by the .venv this checkout already uses for
+    its builds and tests (created when it is missing).  An interpreter that is already a venv - the
+    documented developer setup - is left exactly as it is.
+    """
+    if CONTROL:                                        # the app ships every package it needs
+        return
+    if os.environ.get("STRATA_SETUP_REEXEC") == "1":    # we are the second process: never loop
+        return
+    if sys.prefix != sys.base_prefix:                   # already inside a venv (ours, or the person's own)
+        return
+    venv = ROOT / ".venv"
+    py = venv / ("Scripts/python.exe" if WIN else "bin/python")
+    if not py.exists():
+        say("  This Python is the system one and its packages are read-only (PEP 668), so Strata makes its own")
+        say(f"  environment beside the code: {venv}")
+        try:
+            subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, capture_output=True)
+        except (subprocess.CalledProcessError, OSError):
+            hint = ("Install the venv module first (Debian/Ubuntu: sudo apt install python3-venv; Fedora: "
+                    "sudo dnf install python3-libs) and run it again." if not WIN else
+                    "Install Python 3.11 or newer from python.org (it includes venv) and run it again.")
+            fail("this Python cannot make a private environment, and setup must not write into the system one", hint)
+        if not py.exists():
+            fail("the private environment was created but has no interpreter",
+                 "Delete the folder .venv beside this file and run setup again.")
+    env = dict(os.environ, STRATA_SETUP_REEXEC="1")
+    for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):     # a caller's override would break the new interpreter
+        env.pop(k, None)
+    try:
+        os.execve(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+    except OSError as e:
+        fail(f"the private environment at {venv} cannot be started ({e})",
+             "Delete that folder and run setup again.")
+
+
 def main() -> int:
     if sys.version_info < (3, 11):
         print("Strata setup needs Python 3.11 or newer. Run START-HERE.bat or ./setup.sh with a supported Python.",
               file=sys.stderr)
         return 2
+    if sys.platform == "darwin" and not CONTROL:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) goes on below
+        return mac_setup(sys.argv[1:])
+    own_interpreter()                                  # PEP 668: the system Python cannot take our packages
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
     except Exception:
         pass
-    if sys.platform == "darwin" and not CONTROL:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) goes on below
-        return mac_setup(sys.argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(MULTI_FILE_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
@@ -10349,6 +10435,12 @@ def main() -> int:
     ap.add_argument("--resident-budget-gib", type=float, metavar="N",
                     help="UD-Q4_K_XL, UD-IQ4_XS: the GiB of its experts kept in RAM (default: the RAM less 24 GB, 40 on 64 GB; "
                          "more is kept as you choose, with a note)")
+    ap.add_argument("--kolibri-speed", choices=["fast", "default"], default="fast", metavar="fast|default",
+                    help="Kolibri 1 only: what the run config asks the engine for. fast (the default for a PC whose RAM holds the "
+                         "expert table) writes the slot-decode accelerations this project measured: about 36 tok/s instead of 15 "
+                         "at 8K on the RX 7800 XT, with full logits byte-identical over 8,192 rows. default: the engine's plain "
+                         "decode. Either way the prefill stays the CPU pool (the faster path here). "
+                         "docs/KOLIBRI_SPEED.md has the measurements and what they were measured on")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the engine leaves free for other programs (a game, another model; the engine's "
                          "default: 700); the expert cache takes that much less")

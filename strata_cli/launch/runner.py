@@ -743,6 +743,10 @@ class Runner:
         if self.multi_file():                                # DeepSeek: its own engine package (setup fetches it); the Strata engine is not used
             self.emit("engine", "DeepSeek runs on its own engine package, so the Strata engine is not downloaded for it.", 100)
             return
+        if self.source_build_family():                       # Kolibri 1: setup.py compiles build-kolibri-hip/strata-kolibri from this copy
+            self.emit("engine", f"{self.catalog.tables()[1][self.s.family]['title']} runs on its own engine, built from this copy's "
+                                "source by setup (nothing to download).", 100)
+            return
         self.emit("engine", "Checking the engine for this computer…")
         from strata_control import engine_component as ec
         root = Path(self.components_dir) if self.components_dir else None
@@ -1199,11 +1203,17 @@ class Runner:
                   f"Getting {title} ready (a download may be large; it continues where it stopped if interrupted)…", 0)
         argv = [self.python, str(cat.src / "setup.py"), *self.setup_args()]
         env = self._env()
-        env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(cat.root), PYTHONNOUSERSITE="1")
+        if self.source_build_family():
+            # Kolibri 1 compiles its own engine and prepares its tokenizer from the source tools: setup.py must run as the
+            # source installer, not in the app's Control mode (which only uses the app's bundled preparation tools and cannot build)
+            env.pop("STRATA_CONTROL_INSTALL", None)
+            env.pop("STRATA_INSTALL_DIR", None)
+        else:
+            env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(cat.root), PYTHONNOUSERSITE="1")
         env.pop("STRATA_NEED_ENGINE", None)
         if self.engine_problem:
             env["STRATA_ALLOW_NO_ENGINE"] = "1"              # the person said go on: setup warns about the engine instead of stopping
-        elif not self.multi_file():                          # (DeepSeek does not use the Strata engine: nothing to require)
+        elif not (self.multi_file() or self.source_build_family()):   # (DeepSeek and Kolibri do not use the Strata engine)
             env["STRATA_NEED_ENGINE"] = "1"
         for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
             env.pop(k, None)
@@ -2425,6 +2435,9 @@ class Runner:
             # B03: an engine IS installed, but this plan cannot use it (its signature cannot be checked here, or it is for another card): not "missing"
             text += (f" An engine ({', '.join(here[:3])}) is installed, but it did not pass Strata's check on this computer, so Strata looks for a working one "
                      "first. `strata components engine` says why.")
+        elif self.source_build_family():
+            text += (" The engine is built from this copy's source the first time (a few minutes; CMake, Ninja and the "
+                     "ROCm toolkit must be installed). Nothing is downloaded for it.")
         elif not engine:
             text += " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
         if intel:
@@ -2548,6 +2561,15 @@ class Runner:
         text = "Speed: " + S.speed_words(speed[0], speed[1])
         return text + (". " + S.FASTER_NOTE if speed[0] == "faster" else "")
 
+    def source_build_family(self) -> bool:
+        """This model's family compiles its own engine from this copy (setup.py's `binary` families: Kolibri 1 into build-kolibri-hip/):
+        there is no engine component to download, and nothing about one to report as missing."""
+        try:
+            _m, families, _c, _src = self.catalog.tables()
+            return bool((families.get(self.s.family or "") or {}).get("binary"))
+        except Exception:                                    # noqa: BLE001 - the plan must not fail on this
+            return False
+
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
@@ -2555,6 +2577,10 @@ class Runner:
             if sys.platform == "darwin":
                 return "Drafting: off (DeepSeek's drafter was not faster on a Mac)"
             return "Drafting: DSpark (used when it speeds up answers on this computer)"
+        if self.source_build_family():
+            # Kolibri: its own engine has no draft layer (setup.py's family entry has mtp 0), and drafting.choice_of's fallback is
+            # the MTP, which would claim a drafter this model cannot run
+            return "Drafting: off (this model has no draft layer)"
         try:
             base, cfg = self.installed_state()
             want = self.drafting_inputs(cfg or {})

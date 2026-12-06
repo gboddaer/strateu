@@ -228,8 +228,14 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.family, s.model = catalog.resolve(a.model, a.family)
         if not a.model_path:
             s.model_path = None
-    elif a.family and s.model:
-        s.family = a.family
+    elif a.family:
+        s.family = a.family                              # --family alone: that family's own size (apply_defaults picks it)
+        if catalog is not None:
+            models, families, _c, _src = catalog.tables()
+            if s.family not in families:
+                raise ValueError(f"There is no model family called '{s.family}'. Families: " + ", ".join(sorted(families)) + ".")
+            if s.model and s.model not in catalog.strata.sizes_of(models, s.family):
+                s.model = None                           # a size of another family (a preset's): the family just named decides
     if a.data_dir:
         from strata_control import folders
         found = folders.problem(a.data_dir)
@@ -374,6 +380,20 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices: list[S.Notice] = []
     comp = catalog.computer()
     hw = comp.raw
+    if not (s.family and s.model) and not s.model_path and s.family:
+        # --family without --model: that family's own size, never another family's (it used to be overridden by the
+        # recommendation, so `--family kolibri` quietly planned a Qwen model)
+        _models, families, _c, _src = catalog.tables()
+        if s.family not in families:
+            notices.append(S.Notice("error", f"There is no model family called '{s.family}'.",
+                                    "Families: " + ", ".join(sorted(families)) + "."))
+        else:
+            rows = [r for r in catalog.rows(hw) if r.family == s.family]
+            if rows:
+                pick = next((r for r in rows if r.verdict != "does not fit"), rows[0])
+                s.model = pick.model
+                notices.append(S.Notice("info", f"No size was named, so Strata took {families[s.family]['title']} "
+                                                  f"{pick.model} ({pick.words}).", ""))
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
