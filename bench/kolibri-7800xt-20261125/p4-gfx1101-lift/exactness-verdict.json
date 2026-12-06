@@ -1,0 +1,10 @@
+{
+ "env_mmq_sha256": "ac00b5910adfc37eaaeace1129adce9f4ec6f7bc67d1e95606e98192bd43f97d",
+ "auto_mmq_sha256": "ac00b5910adfc37eaaeace1129adce9f4ec6f7bc67d1e95606e98192bd43f97d",
+ "fixed86_reference_sha256": "909ddc3972586650546426275daea6ad08f77e6be227862593918f6bdb0077c0",
+ "cmp_exit": 0,
+ "both_equal_reference": false,
+ "auto_mmq_active": false,
+ "auto_tuning_discovered_without_env": false,
+ "note": "MISMATCH as recorded - env-mmq is the recorded fixed-86 configuration replayed on the lifted binary."
+}

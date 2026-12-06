@@ -1,0 +1,56 @@
+{
+  "certificate": "kolibri-tier2-packed-arm",
+  "date": "2026-12-03",
+  "branch": "p4-gfx1101-default",
+  "arm": {
+    "name": "D (Q8_K resident + packed attention + one-queue mixed expert)",
+    "env": ["STRATA_KOLIBRI_SLOT_Q8K=1", "STRATA_KOLIBRI_SLOT_Q8K_BATCH=1",
+            "STRATA_KOLIBRI_DEC_ONE_QUEUE=1", "STRATA_KOLIBRI_DEC_STREAM=1",
+            "STRATA_KOLIBRI_ATTN_PACKED=1", "STRATA_KOLIBRI_PF_HOT_FEED=1",
+            "STRATA_KOLIBRI_ATTN_PV_LOAD8=1"],
+    "placement": "--expert-slots auto --expert-slots-hot --expert-slots-profile (shared seed) --expert-slots-swaps 0 0 0",
+    "hardware": "Radeon RX 7800 XT (gfx1101), Ryzen 9 7950X3D-class, Linux, ROCm 7.2.2"
+  },
+  "binaries": {
+    "default": "6832e2dfa4936e03a7c725605c71335cc5297e75d639d6524709451e0432bb3e",
+    "packed": "68ed2e395b190637d99adfdc1d20dadb933a8f1de08263bb1a4874feb913a18e",
+    "packed_diverged_v1": "ac9376b0192dac3f... (T2-failed port iteration, kept for the record)"
+  },
+  "t2_default_identity": {
+    "verdict": "PASS",
+    "instrument": "recorded clean-scratch-probe fixed-86 command + preserved environment",
+    "default_dump_sha256": "f839d6ed86ebea46c987be935e16724a0c188f9b9b064b8129e14b3237f639d2",
+    "packed_dump_sha256": "f839d6ed86ebea46c987be935e16724a0c188f9b9b064b8129e14b3237f639d2",
+    "cmp": 0,
+    "note": "the default dump also reproduces the preserved Dec-2 campaign artifact byte-for-byte; v1/v2 packed binaries DIVERGED (root cause: port changed the shipped slot gemv, pool predicate, PF_MMQ layer-pair auto-enable, MMQ_PIPE/DMA/SLOTSRC defaults; fixed, see LEDGER T2 record)"
+  },
+  "gate1_teacher_forced": {
+    "verdict": "FAIL",
+    "gate": "top-1 agreement >= 0.98 (mean/P95/P99 KL recorded)",
+    "rows_total": 8192, "rows_sampled": 4096, "vocab": 128000,
+    "top1_agreement": 0.745849609375,
+    "mean_kl": 0.46481368136952145,
+    "p95_kl": 1.873917911771447,
+    "p99_kl": 6.746282943587218,
+    "max_kl": 18.844659256399012,
+    "high_conf_positions": 2371, "high_conf_flips": 253,
+    "high_conf_top1_agreement": 0.8932939687895403,
+    "evidence": "bench/kolibri-7800xt-20261125/packed-tier2/gate1/{a-ship,d-packed}/ + compare-a-d.json",
+    "disclosures": [
+      "first metric pass used rows=8193 (vocab computed 127984, rows shifted); discarded and recomputed at the verified 8192 rows",
+      "seed.tsv is a disclosed substitution: the campaign's MMQTOUCH-derived seed was not preserved; both arms share the same profile, so the arms stay matched to each other",
+      "the ported arm measures far worse than the campaign-era D arm (74.6% vs 93.5% top-1; 0.465 vs 0.062 mean KL); cause NOT confirmed - candidates: batched resident Q8_K path vs the campaign's replay-checked per-pick path, packed-attention interaction on the merged tree, and cross-binary context in the campaign numbers (A side was the 35d570 candidate-era binary)"
+    ]
+  },
+  "gate2_greedy_chase": {"verdict": "NOT-RUN", "reason": "gate 1 failed (early-exit rule in LEDGER.md)"},
+  "gate3_divergence_character": {"verdict": "NOT-RUN", "reason": "gate 1 failed"},
+  "gate4_heldout_ppl": {"verdict": "NOT-RUN", "reason": "gate 1 failed; prior campaign point +0.349% (CI -0.67%..+1.41%) remains context only"},
+  "gate5_functional": {"verdict": "NOT-RUN", "reason": "gate 1 failed"},
+  "gate6_cross_engine_context": {"verdict": "NOT-RUN", "reason": "context gate; sequence ended at gate 1"},
+  "context_prior_evidence": {
+    "campaign_20261125": "D decode +46.2% (matched static-88 block, 34.257 vs 23.440 tok/s); 128-row top-1 91.41%; 8192-row top-1 93.49% mean KL 0.0624; 32K top-1 98.44% - all candidate-tree binaries, pre-clean",
+    "chase_20261202": "ours/polystrata/llama.cpp all diverge at near-ties (median first divergence 2-207 steps); cross-engine agreement is a sensor, not a gate"
+  },
+  "verdict": "NOT CERTIFIED. The packed Q8_K decode arm fails gate 1 on the current tree (top-1 74.58% vs the owner-approved 98%), by a wide margin and with 253/2371 high-confidence flips. The arm stays unpromoted and is NOT offered as a qualified opt-in. No default changed; the shipped default path is byte-identical (T2 cmp 0).",
+  "policy_reference": "docs/KOLIBRI_ACCURACY_POLICY.md, 'Opt-in fast arms: the two-tier track' (owner-approved thresholds 2026-12-02)"
+}

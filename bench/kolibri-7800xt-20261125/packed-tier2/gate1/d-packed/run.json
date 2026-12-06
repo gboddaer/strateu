@@ -1,0 +1,9 @@
+{
+  "returncode": 0,
+  "binary_sha256": "68ed2e395b190637d99adfdc1d20dadb933a8f1de08263bb1a4874feb913a18e",
+  "prompt_sha256": "9f14025af0065b30e47e23ebb3b491d39ae8ed17d33739e5ff3827ffb3634953",
+  "force_count": 8191,
+  "prompt_count": 1,
+  "logits_bytes": 4194304000,
+  "logits_rows": 8192
+}

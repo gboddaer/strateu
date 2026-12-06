@@ -160,6 +160,33 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 /// bounds. Returns false and launches nothing where this exact dispatch is unavailable (other formats, selection
 /// counts, gfx906 wave layout, a registered packed-Q6 table, or an unaligned DERIVED weight pointer). An unaligned
 /// base pointer, invalid shapes/pointers, or a negative/overflowing slot offset throws like the other launch helpers.
+constexpr int kMmvqSlotsMax = 32;
+
+struct MmvqSlots {
+    const void* w[kMmvqSlotsMax];
+    const void* x[kMmvqSlotsMax];
+    float* y[kMmvqSlotsMax];
+};
+
+// The same launch, with the slot ids read from device memory so a recorded graph can
+// replay it after the host updates the id buffer.
+struct MmvqIds {
+    const void* base;
+    std::size_t weight_stride;
+    const int32_t* ids;
+    const void* x;
+    std::size_t x_stride;
+    int x_every;
+    float* y;
+    std::size_t y_stride;
+};
+
+// Several matrices of one format and shape in one launch.  Returns false, launching nothing,
+// for a format without a slots kernel.  Bitwise to native_mmvq for one matrix at a time.
+bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
+bool native_mmvq_slots_wide();
+bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);
+
 bool native_mmvq_selected(int ggml_type, const void* base, std::size_t weight_stride, const int* host_slots,
                           const void* x_q8_1, std::size_t x_q8_1_stride, float* y, int n_in, int n_out,
                           int selections, void* stream);

@@ -1,0 +1,18 @@
+{
+  "ref": "a-ship (default binary 6832e2df...)",
+  "cand": "d-packed (packed binary 68ed2e39...)",
+  "rows_total": 8192,
+  "gate": "top1 >= 0.98",
+  "rows_sampled": 4096,
+  "vocab": 128000,
+  "mean_kl": 0.46481368136952145,
+  "p95_kl": 1.873917911771447,
+  "p99_kl": 6.746282943587218,
+  "max_kl": 18.844659256399012,
+  "top1_agreement": 0.745849609375,
+  "high_conf_positions": 2371,
+  "high_conf_flips": 253,
+  "high_conf_top1_agreement": 0.8932939687895403,
+  "gate1_pass": false,
+  "note": "first attempt passed rows=8193 (vocab computed 127984, rows shifted); recomputed at 8192, vocab verified"
+}
